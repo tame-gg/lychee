@@ -479,13 +479,7 @@ test.describe('reconnect', () => {
     await expect.poll(() => h.status()).toBe('on')
     expect(seen).toEqual(['hello', 'subscribe', 'status'])
     expect(h.controller.state().helper?.instance).toBe(instance)
-    // A state event that arrives in its own read (named pipes) pushes `on` again after the
-    // reconnect, so the tail is not always exactly [reconnecting, on].
-    const statuses = h.pushes.map((push) => push.status)
-    const reconnectAt = statuses.lastIndexOf('reconnecting')
-    expect(reconnectAt).toBeGreaterThanOrEqual(0)
-    expect(statuses.slice(reconnectAt + 1)).toContain('on')
-    expect(statuses.at(-1)).toBe('on')
+    expect(h.pushes.map((push) => push.status).slice(-2)).toEqual(['reconnecting', 'on'])
   })
 
   test('a crashed helper is reported as stopped, the history is kept and the next enable relaunches', async ({

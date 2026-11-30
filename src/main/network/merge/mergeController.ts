@@ -570,8 +570,13 @@ export class MergeController {
     this.sessionReady = false
     client.on('state', (info) => {
       if (this.client !== client) return
+      // A repeated state (on while already on, after reconnect's own status) is not pushed
+      // again. A status change is pushed once by refreshStatus.
+      const repeated = this.helperState?.state === info.state
+      const before = this.status
       this.helperState = info
       this.refreshStatus()
+      if (repeated || this.status !== before) return
       this.pushSoon(true)
     })
     client.on('stats', (data) => {
