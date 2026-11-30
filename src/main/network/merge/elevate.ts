@@ -623,9 +623,8 @@ function watchedHelper(controlPath: string): HelperProcess {
   if (report) {
     try {
       rmSync(report, { force: true })
-    } catch (error) {
-      void error
-    }
+      // eslint-disable-next-line no-empty
+    } catch {}
     timer = setInterval(() => {
       let text: string
       let mtimeMs = 0

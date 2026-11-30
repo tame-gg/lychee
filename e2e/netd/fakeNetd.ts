@@ -389,6 +389,10 @@ export class FakeNetd extends EventEmitter {
 
   /** Resolves when the fake starts executing a request with this command. */
   nextRequest(cmd: Cmd, timeoutMs = 2000): Promise<{ id: number }> {
+    // Named pipes can deliver the frame before the client's write promise resolves, so the
+    // request may already be executing by the time a test starts waiting.
+    const already = this.executingId(cmd)
+    if (already !== null) return Promise.resolve({ id: already })
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.off('request', handler)
@@ -812,14 +816,30 @@ export class FakeNetd extends EventEmitter {
     const ok = conn.socket.write(JSON.stringify(frame) + '\n')
     if (!ok && !conn.stallTimer) {
       conn.needDrain = true
-      conn.stallTimer = this.clock.setTimeout(() => {
-        conn.stallTimer = null
-        conn.closed = true
-        conn.socket.destroy()
-        this.connectionGone(conn)
-      }, WRITE_STALL_MS)
-      this.emit('writeStall')
+      const arm = (): void => {
+        if (conn.closed || conn.stallTimer || !conn.needDrain) return
+        conn.stallTimer = this.clock.setTimeout(() => {
+          conn.stallTimer = null
+          conn.closed = true
+          conn.socket.destroy()
+          this.connectionGone(conn)
+        }, WRITE_STALL_MS)
+        this.emit('writeStall')
+      }
+      // A clock jump writes a burst before the client can read. Arming the stall in that same
+      // jump would drop the connection on a small pipe (Windows) before the test drains it.
+      if (this.clock.isAdvancing) queueMicrotask(arm)
+      else arm()
     }
+  }
+
+  private executingId(cmd: string): number | null {
+    const conns = new Set(this.pending)
+    if (this.sessionConn) conns.add(this.sessionConn)
+    for (const conn of conns) {
+      if (conn.executing?.cmd === cmd) return conn.executing.id
+    }
+    return null
   }
 
   // ---- Commands (sections 5 and 7) ---------------------------------------------------------

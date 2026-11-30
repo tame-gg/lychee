@@ -77,6 +77,10 @@ test.describe('helperLocation', () => {
   })
 
   test('a Linux helper this user may not execute is passed over', () => {
+    test.skip(
+      process.platform === 'win32',
+      'Windows has no Unix execute bit, so a mode 0644 file is still runnable'
+    )
     const packaged = join(root, 'resources', 'helper', 'lychee-netd')
     mkdirSync(join(root, 'resources', 'helper'), { recursive: true })
     writeFileSync(packaged, '', { mode: 0o644 })

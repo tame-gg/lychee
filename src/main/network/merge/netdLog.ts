@@ -48,9 +48,8 @@ export class NetdLog {
     this.file = join(dir, NETD_LOG_NAME)
     try {
       mkdirSync(dir, { recursive: true })
-    } catch (error) {
-      void error
-    }
+      // eslint-disable-next-line no-empty
+    } catch {}
   }
 
   write(line: string): void {
@@ -58,9 +57,8 @@ export class NetdLog {
     try {
       this.rotate(Buffer.byteLength(text))
       appendFileSync(this.file, text)
-    } catch (error) {
-      void error
-    }
+      // eslint-disable-next-line no-empty
+    } catch {}
   }
 
   private rotate(incoming: number): void {
