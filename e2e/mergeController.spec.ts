@@ -482,6 +482,58 @@ test.describe('reconnect', () => {
     expect(h.pushes.map((push) => push.status).slice(-2)).toEqual(['reconnecting', 'on'])
   })
 
+  test('a state event that stays on still pushes when autopause or capture changes', async ({
+    make
+  }) => {
+    const h = make()
+    await h.controller.start()
+    h.launcher.options = {
+      adapters: [
+        {
+          name: 'en0',
+          index: 4,
+          ip: '192.168.1.23',
+          ip6: null,
+          description: 'Wi-Fi',
+          state: 'up',
+          state6: 'none'
+        }
+      ]
+    }
+    await h.controller.setMerging(true)
+    const fake = h.launcher.fake
+    expect(h.status()).toBe('on')
+    expect(h.controller.state().autopause?.status).toBe('held')
+
+    const beforeAutopause = h.pushes.length
+    fake.addAdapter({
+      name: 'en7',
+      index: 12,
+      ip: '192.168.2.5',
+      ip6: null,
+      description: 'USB 10/100/1000 LAN',
+      state: 'up',
+      state6: 'none'
+    })
+    await expect
+      .poll(() =>
+        h.pushes.slice(beforeAutopause).some((push) => push.autopause?.status === 'armed')
+      )
+      .toBe(true)
+    expect(h.controller.state().helperState).toBe('on')
+
+    const beforeCapture = h.pushes.length
+    fake.setCapture(false, 'wintun.dll not found')
+    await expect
+      .poll(() =>
+        h.pushes
+          .slice(beforeCapture)
+          .some((push) => push.capture?.available === false && push.helperState === 'on')
+      )
+      .toBe(true)
+    expect(h.pushes.at(-1)?.capture).toEqual({ available: false, error: 'wintun.dll not found' })
+  })
+
   test('a crashed helper is reported as stopped, the history is kept and the next enable relaunches', async ({
     make,
     netd

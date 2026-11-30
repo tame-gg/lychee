@@ -28,8 +28,6 @@ function Calendar({
   buttonVariant?: React.ComponentProps<typeof Button>['variant']
 }): React.JSX.Element {
   const defaultClassNames = getDefaultClassNames()
-  // Stable identities: a new function here remounts the day grid on every parent render, and the
-  // month buttons never sit still long enough to be clicked.
   const dayPickerComponents = React.useMemo(
     () => ({
       Root: ({ className, rootRef, ...rootProps }: React.ComponentProps<typeof Root>) => {

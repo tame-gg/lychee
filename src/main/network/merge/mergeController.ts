@@ -73,6 +73,11 @@ export const STOPPED_MESSAGE = 'Helper stopped unexpectedly'
 export const RECONNECTING_MESSAGE = 'Reconnecting to the network helper'
 export const BUSY_MESSAGE = 'Another Lychee is already using the network helper'
 
+function sameMergeSnapshot(before: MergeState, after: MergeState): boolean {
+  const view = (state: MergeState): MergeState => ({ ...state, stateSince: null })
+  return JSON.stringify(view(before)) === JSON.stringify(view(after))
+}
+
 type CommandFailure = { status: 'error' | 'unsupported' | 'needs_permission'; message: string }
 
 type Established =
@@ -570,13 +575,10 @@ export class MergeController {
     this.sessionReady = false
     client.on('state', (info) => {
       if (this.client !== client) return
-      // A repeated state (on while already on, after reconnect's own status) is not pushed
-      // again. A status change is pushed once by refreshStatus.
-      const repeated = this.helperState?.state === info.state
-      const before = this.status
+      const before = this.state()
       this.helperState = info
       this.refreshStatus()
-      if (repeated || this.status !== before) return
+      if (sameMergeSnapshot(before, this.state())) return
       this.pushSoon(true)
     })
     client.on('stats', (data) => {

@@ -35,7 +35,6 @@ export function useNetworkUsage(active: boolean, revision = 0): Record<string, n
         .networkUsage()
         .then((next) => {
           if (disposed) return
-          // An unchanged poll must not re-render: the schedule calendar rebuilds if its parent does.
           setUsage((current) => (sameUsage(current, next) ? current : next))
         })
         .catch(() => {})

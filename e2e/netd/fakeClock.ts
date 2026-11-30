@@ -32,7 +32,6 @@ export class FakeClock {
     return this.current
   }
 
-  /** True while `advance` is firing timers, so a burst of scripted output is not a write stall. */
   get isAdvancing(): boolean {
     return this.advancing
   }
@@ -63,21 +62,23 @@ export class FakeClock {
     if (!Number.isFinite(ms) || ms < 0) throw new Error(`bad advance ${ms}`)
     const target = this.current + ms
     this.advancing = true
-    try {
-      for (;;) {
-        const next = this.timers
-          .filter((t) => t.due <= target)
-          .sort((a, b) => a.due - b.due || a.order - b.order)[0]
-        if (!next) break
-        this.timers = this.timers.filter((t) => t.id !== next.id)
-        // Never move backwards: a timer that was already overdue (after jumpTo) fires at "now".
-        if (next.due > this.current) this.current = next.due
+    for (;;) {
+      const next = this.timers
+        .filter((t) => t.due <= target)
+        .sort((a, b) => a.due - b.due || a.order - b.order)[0]
+      if (!next) break
+      this.timers = this.timers.filter((t) => t.id !== next.id)
+      // Never move backwards: a timer that was already overdue (after jumpTo) fires at "now".
+      if (next.due > this.current) this.current = next.due
+      try {
         next.fn()
+      } catch (error) {
+        this.advancing = false
+        throw error
       }
-      this.current = target
-    } finally {
-      this.advancing = false
     }
+    this.current = target
+    this.advancing = false
   }
 
   /** Advances until `now()` equals `ts`, firing timers on the way. */

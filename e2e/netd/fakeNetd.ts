@@ -389,8 +389,6 @@ export class FakeNetd extends EventEmitter {
 
   /** Resolves when the fake starts executing a request with this command. */
   nextRequest(cmd: Cmd, timeoutMs = 2000): Promise<{ id: number }> {
-    // Named pipes can deliver the frame before the client's write promise resolves, so the
-    // request may already be executing by the time a test starts waiting.
     const already = this.executingId(cmd)
     if (already !== null) return Promise.resolve({ id: already })
     return new Promise((resolve, reject) => {
@@ -826,8 +824,6 @@ export class FakeNetd extends EventEmitter {
         }, WRITE_STALL_MS)
         this.emit('writeStall')
       }
-      // A clock jump writes a burst before the client can read. Arming the stall in that same
-      // jump would drop the connection on a small pipe (Windows) before the test drains it.
       if (this.clock.isAdvancing) queueMicrotask(arm)
       else arm()
     }

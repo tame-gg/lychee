@@ -138,8 +138,6 @@ test('showing a file that has moved says so in a dialog, not on the page', async
   serve
 }) => {
   const origin = await serve({ size: BLOCK })
-  // Completion reloads history on a short debounce. Wait that reload out while the file is
-  // still in place, or it observes the move and the menu no longer offers Show in folder.
   const historySettled = lychee.page.evaluate(
     () =>
       new Promise<void>((resolve) => {
@@ -158,7 +156,7 @@ test('showing a file that has moved says so in a dialog, not on the page', async
   await historySettled
   const { rename } = await import('node:fs/promises')
   const page = lychee.page
-  // The window hasn't been told about the move yet, so the menu still offers it.
+  // The window hasn't been told yet, so the menu still offers it.
   await rename(complete.destinationPath, `${complete.destinationPath}.moved`)
   try {
     await page.getByRole('button', { name: `Open ${complete.fileName}`, exact: true }).click({
