@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -52,21 +53,8 @@ func serve(args []string) int {
 		return control.ExitUsage
 	}
 
-	if code, err := control.CheckPrivilege(); err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
+	if code, err := preflight(systemPreflight, os.Stderr); err != nil {
 		return code
-	}
-	if code, err := control.SelfCheck(os.Stderr); err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
-		return code
-	}
-	if platform.NetMergeRunning() {
-		fmt.Fprintln(os.Stderr, "another connection-merging tool is running")
-		return control.ExitConflict
-	}
-	if !platform.SingleInstance() {
-		fmt.Fprintln(os.Stderr, "another connection-merging tool is running")
-		return control.ExitConflict
 	}
 
 	capture := control.CaptureStatus{Available: true}
@@ -114,6 +102,45 @@ func serve(args []string) int {
 
 	fmt.Fprintln(os.Stderr, "listening on", *controlPath)
 	return srv.Serve()
+}
+
+type preflightDeps struct {
+	checkPrivilege  func() (int, error)
+	selfCheck       func(io.Writer) (int, error)
+	netMergeRunning func() bool
+	singleInstance  func() bool
+}
+
+var systemPreflight = preflightDeps{
+	checkPrivilege:  control.CheckPrivilege,
+	selfCheck:       control.SelfCheck,
+	netMergeRunning: platform.NetMergeRunning,
+	singleInstance:  platform.SingleInstance,
+}
+
+var (
+	errNetMergeRunning = errors.New("another connection-merging tool is running")
+	errAlreadyRunning  = errors.New("lychee-netd is already running")
+)
+
+func preflight(d preflightDeps, stderr io.Writer) (int, error) {
+	if code, err := d.checkPrivilege(); err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return code, err
+	}
+	if code, err := d.selfCheck(stderr); err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return code, err
+	}
+	if d.netMergeRunning() {
+		fmt.Fprintln(stderr, errNetMergeRunning)
+		return control.ExitConflict, errNetMergeRunning
+	}
+	if !d.singleInstance() {
+		fmt.Fprintln(stderr, errAlreadyRunning)
+		return control.ExitConflict, errAlreadyRunning
+	}
+	return control.ExitOK, nil
 }
 
 type logSink struct {
