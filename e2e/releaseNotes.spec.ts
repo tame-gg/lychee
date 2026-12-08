@@ -157,35 +157,54 @@ test('the shipped changelog has an entry for the current version @smoke', () => 
   expect(run.status).toBe(0)
   expect(run.stdout).toMatch(/^- \*\*/m)
   expect(run.stdout).not.toContain('each time merging starts')
+  // The Mac asks once at setup and once per helper update, not every time combining starts.
+  expect(run.stdout).not.toContain('On Mac and the Linux AppImage, turning it on asks')
 })
+
+const NETD_NOTE =
+  'On Mac, updating Lychee asks once for an administrator password to update the network helper; the Linux AppImage asks each time; deb and rpm need nothing extra.'
 
 test('a release that changes lychee-netd says when an administrator password is asked', () => {
   const root = test.info().outputPath('release-netd')
-  const script = prepareRelease(root, builds('1.2.0'))
-  writeFileSync(
-    join(root, 'release/changelog.js'),
-    `module.exports.LycheeChangelog = ${JSON.stringify([
-      {
-        version: 'v1.2.0',
-        netd: true,
-        items: [
-          {
-            kind: 'improved',
-            title: 'Network helper',
-            text: 'The network helper was updated.'
-          }
-        ]
-      }
-    ])}\n`
+  try {
+    const script = prepareRelease(root, builds('1.2.0'))
+    writeFileSync(
+      join(root, 'release/changelog.js'),
+      `module.exports.LycheeChangelog = ${JSON.stringify([
+        {
+          version: 'v1.2.0',
+          netd: true,
+          items: [
+            {
+              kind: 'improved',
+              title: 'Network helper',
+              text: 'The network helper was updated.'
+            }
+          ]
+        }
+      ])}\n`
+    )
+    const notes = spawnSync(process.execPath, [script, 'v1.2.0', '--changelog'], {
+      encoding: 'utf8'
+    })
+    expect(notes.status, notes.stderr).toBe(0)
+    expect(notes.stdout).toContain(NETD_NOTE)
+    expect(notes.stdout).toContain('Network helper')
+  } finally {
+    // Like the prepared releases above: the copied scripts must not stay where eslint finds them.
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('v0.1.3, the first release with the network helper, carries the helper note', () => {
+  const run = spawnSync(
+    process.execPath,
+    [resolve(__dirname, '../scripts/release-notes.mjs'), 'v0.1.3', '--changelog'],
+    { encoding: 'utf8' }
   )
-  const notes = spawnSync(process.execPath, [script, 'v1.2.0', '--changelog'], {
-    encoding: 'utf8'
-  })
-  expect(notes.status, notes.stderr).toBe(0)
-  expect(notes.stdout).toContain(
-    'On Mac and the Linux AppImage, turning it on asks for an administrator password each time; Linux deb and rpm installs need nothing extra.'
-  )
-  expect(notes.stdout).toContain('Network helper')
+  expect(run.status).toBe(0)
+  expect(run.stdout).toContain('Combine connections')
+  expect(run.stdout).toContain(NETD_NOTE)
 })
 
 test('the v0.1.0 changelog entry keeps its release notes', () => {

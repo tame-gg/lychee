@@ -4,6 +4,9 @@
  * entry in the same PR as the version bump, newest first.
  *
  * `kind` is one of new, faster, improved or fixed; `text` may wrap `code` in backticks.
+ * `netd: true` marks a release that changes the network helper, lychee-netd: its release notes
+ * then say when updating asks for an administrator password (NETD_RELEASE_NOTE in
+ * scripts/release-notes.mjs).
  */
 ;(function (root) {
   'use strict'
@@ -11,11 +14,12 @@
   root.LycheeChangelog = [
     {
       version: 'v0.1.3',
+      netd: true,
       items: [
         {
           kind: 'new',
           title: 'Combine connections',
-          text: 'The Network page can send traffic from every app over all of your connections at once, on Mac and Linux. Combining is off until you turn it on. On Mac and the Linux AppImage, turning it on asks for an administrator password each time; Linux deb and rpm installs need nothing extra. The virtual adapter it adds stays hidden.'
+          text: 'The Network page can send traffic from every app over all of your connections at once, on Mac and Linux. Combining is off until you turn it on. On Mac, the first time asks for an administrator password, and again after an update changes the network helper. The Linux AppImage asks each time; deb and rpm installs need nothing extra. The virtual adapter it adds stays hidden.'
         },
         {
           kind: 'improved',
