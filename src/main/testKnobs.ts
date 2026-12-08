@@ -23,6 +23,9 @@ export const testKnobs = {
   /** Keeps the window off-screen so a test run doesn't pop windows up over the desktop. */
   hideWindow: env['LYCHEE_E2E_HIDE_WINDOW'] === '1',
   netdControlPath: env['LYCHEE_E2E_NETD'] || undefined,
+  /** `LYCHEE_E2E_TAILSCALE_STATUS=none` reports no Tailscale; any other value is the path of a
+   * recorded `tailscale status --json`. Keeps the suite from reading the machine's own Tailscale. */
+  tailscaleStatus: env['LYCHEE_E2E_TAILSCALE_STATUS'] || undefined,
   diagnosticsPath: env['LYCHEE_E2E_DIAGNOSTICS'] || undefined,
   /** `LYCHEE_NETWORK_PAGE=1` shows the Network page; `mock` (or `mock:<status>`, e.g.
    * `mock:not_installed`) drives it from a simulation instead of the helper. */

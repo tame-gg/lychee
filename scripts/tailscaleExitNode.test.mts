@@ -26,6 +26,17 @@ test('an exit node in recorded status is active', () => {
   })
 })
 
+test('an exit node kept while Tailscale is stopped is not active', () => {
+  const status = JSON.parse(read('tailscale-exit-node-on.json')) as { BackendState: string }
+  for (const state of ['Stopped', 'NeedsLogin', 'Starting', 'NoState']) {
+    status.BackendState = state
+    assert.deepEqual(parseTailscaleStatus(JSON.stringify(status)), {
+      detected: true,
+      active: false
+    })
+  }
+})
+
 test('offering an exit node without using one is not active', () => {
   const status = read('tailscale-exit-node-off.json')
   assert.deepEqual(parseTailscaleStatus(status), { detected: true, active: false })

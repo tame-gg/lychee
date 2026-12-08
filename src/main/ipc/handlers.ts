@@ -46,6 +46,15 @@ import { testKnobs } from '../testKnobs'
 import { showUpdateMenu, updateState } from '../updater'
 import { setInterfaceSize } from '../windowZoom'
 
+/** The e2e suite's stand-in for `tailscale status --json` (see testKnobs.tailscaleStatus). */
+function recordedTailscaleStatus(
+  knob: string | undefined
+): (() => Promise<string | null>) | undefined {
+  if (knob === undefined) return undefined
+  if (knob === 'none') return async () => null
+  return async () => readFileSync(knob, 'utf8')
+}
+
 async function openNetworkSettings(): Promise<void> {
   if (process.platform === 'win32') {
     await shell.openExternal('ms-settings:network-status')
@@ -130,6 +139,7 @@ export function registerIpcHandlers(
           logNetd
         ),
     version: app.getVersion(),
+    readTailscaleStatus: recordedTailscaleStatus(testKnobs.tailscaleStatus),
     timing: testKnobs.netdControlPath ? undefined : { connectTimeoutMs: HELPER_PROMPT_MS },
     settings: {
       load: async () => (await loadSettings()).merge ?? DEFAULT_MERGE_SETTINGS,

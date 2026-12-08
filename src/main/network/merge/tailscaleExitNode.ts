@@ -31,6 +31,12 @@ export function parseTailscaleStatus(text: string): ExitNodeDetection {
     return { detected: false, active: false }
   }
   if (!isRecord(parsed)) return { detected: false, active: false }
+  // A stopped (or logged-out, or still starting) Tailscale keeps its exit node preference in
+  // ExitNodeStatus but has no routes installed, so nothing collides with the helper's /1 routes.
+  // Only a running backend can be using an exit node.
+  if (typeof parsed.BackendState === 'string' && parsed.BackendState !== 'Running') {
+    return { detected: true, active: false }
+  }
   if (isRecord(parsed.ExitNodeStatus)) return { detected: true, active: true }
   if (isRecord(parsed.Peer)) {
     for (const peer of Object.values(parsed.Peer)) {
