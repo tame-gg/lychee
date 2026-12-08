@@ -730,14 +730,18 @@ export function windowsRemoveScript(options: WindowsRemoveScriptOptions): string
 // running from the folder, and the folder. NSIS keeps the whole command line in one string of at
 // most 1024 characters, so the script is written short; e2e/windowsInstall.spec.ts holds it to
 // that. It must also work in 32-bit Windows PowerShell, which the 32-bit uninstaller may start:
-// ProgramW6432 is the 64-bit Program Files in both, and Win32_Process sees 64-bit processes.
+// ProgramW6432Dir is the 64-bit Program Files in both registry views, and Win32_Process sees
+// 64-bit processes. The folder comes from HKLM, not the ProgramW6432 variable: an elevated process
+// gets the user's own variables from HKCU\Environment, so the user could point the recursive
+// removal anywhere. Its name has no wildcard characters, so rm's -Path needs no -LiteralPath. Only
+// aliases built into Windows PowerShell are used (gwmi, not the CimCmdlets module's gcim).
 export const WINDOWS_REMOVE_ALL_SCRIPT = [
   '$env:PSModulePath="$PSHOME\\Modules"',
-  `$d="$env:ProgramW6432\\${WINDOWS_HELPER_FOLDER}"`,
-  `Get-ScheduledTask -TaskPath ${WINDOWS_TASK_FOLDER} -TaskName ${WINDOWS_TASK_PREFIX}* -EA 0|Unregister-ScheduledTask -Confirm:0`,
-  `Get-CimInstance Win32_Process -Filter "Name='lychee-netd.exe'"|?{$_.ExecutablePath -like "$d\\*"}|%{spps $_.ProcessId -Force}`,
+  `$d=(gp HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion).ProgramW6432Dir+'\\${WINDOWS_HELPER_FOLDER}'`,
+  `Get-ScheduledTask ${WINDOWS_TASK_PREFIX}* ${WINDOWS_TASK_FOLDER}|Unregister-ScheduledTask -Confirm:0`,
+  `gwmi Win32_Process -Filter "Name='lychee-netd.exe'"|?{$_.ExecutablePath -like "$d\\*"}|%{spps $_.ProcessId -Force}`,
   'sleep 1',
-  'rm -LiteralPath $d -Recurse -Force'
+  'rm $d -Recurse -Force'
 ].join('\n')
 
 // The arguments build/installer.nsh passes to powershell.exe.

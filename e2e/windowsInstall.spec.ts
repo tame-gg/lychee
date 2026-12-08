@@ -770,6 +770,11 @@ test.describe('the elevated step', () => {
     // NSIS_MAX_STRLEN is 1024 in a standard NSIS build, terminator included.
     expect(WINDOWS_REMOVE_ALL_ARGUMENTS.length).toBeLessThan(1024)
     for (const line of WINDOWS_REMOVE_ALL_SCRIPT.split('\n')) expect(nsh).toContain(`#   ${line}`)
+    // The folder it removes comes from HKLM: the user can set any variable an elevated process sees.
+    expect(WINDOWS_REMOVE_ALL_SCRIPT).toContain(
+      "(gp HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion).ProgramW6432Dir+'\\Lychee Network Helper'"
+    )
+    expect(WINDOWS_REMOVE_ALL_SCRIPT.replace(/^\$env:PSModulePath=/, '')).not.toMatch(/\$env:/i)
   })
 
   test('PowerShell parses every script', () => {

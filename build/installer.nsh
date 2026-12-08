@@ -57,25 +57,31 @@
 # %ProgramFiles%\Lychee Network Helper and registers the on-demand task \Lychee\lychee-netd-<SID>
 # for each account that uses it (src/main/network/merge/windowsInstall.ts). Neither is under
 # $INSTDIR, so the uninstaller removes them itself, with one UAC prompt: every account's task, any
-# helper still running from the folder, then the folder.
+# helper still running from the folder, then the folder. The prompt names Windows PowerShell, not
+# Lychee, so the progress page says first what it is for.
 #
 # Updates run the old version's uninstaller with --updated and keep both: the new version checks
 # the copy against its own and asks to update it. Silent uninstalls keep them too, because a
-# prompt nobody sees would only stall the uninstall. Declining the prompt leaves them in place.
+# prompt nobody sees would only stall the uninstall. Declining the prompt leaves them in place,
+# and the progress page says so.
 #
 # The command is WINDOWS_REMOVE_ALL_SCRIPT from windowsInstall.ts, encoded for -EncodedCommand;
 # e2e/windowsInstall.spec.ts checks that the two match. Decoded, it is:
 #   $env:PSModulePath="$PSHOME\Modules"
-#   $d="$env:ProgramW6432\Lychee Network Helper"
-#   Get-ScheduledTask -TaskPath \Lychee\ -TaskName lychee-netd-* -EA 0|Unregister-ScheduledTask -Confirm:0
-#   Get-CimInstance Win32_Process -Filter "Name='lychee-netd.exe'"|?{$_.ExecutablePath -like "$d\*"}|%{spps $_.ProcessId -Force}
+#   $d=(gp HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion).ProgramW6432Dir+'\Lychee Network Helper'
+#   Get-ScheduledTask lychee-netd-* \Lychee\|Unregister-ScheduledTask -Confirm:0
+#   gwmi Win32_Process -Filter "Name='lychee-netd.exe'"|?{$_.ExecutablePath -like "$d\*"}|%{spps $_.ProcessId -Force}
 #   sleep 1
-#   rm -LiteralPath $d -Recurse -Force
+#   rm $d -Recurse -Force
 !macro customUnInstall
   ${ifNot} ${isUpdated}
     ${ifNot} ${Silent}
       ${if} ${FileExists} "$PROGRAMFILES64\Lychee Network Helper\*.*"
-        ExecShellWait "runas" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand JABlAG4AdgA6AFAAUwBNAG8AZAB1AGwAZQBQAGEAdABoAD0AIgAkAFAAUwBIAE8ATQBFAFwATQBvAGQAdQBsAGUAcwAiAAoAJABkAD0AIgAkAGUAbgB2ADoAUAByAG8AZwByAGEAbQBXADYANAAzADIAXABMAHkAYwBoAGUAZQAgAE4AZQB0AHcAbwByAGsAIABIAGUAbABwAGUAcgAiAAoARwBlAHQALQBTAGMAaABlAGQAdQBsAGUAZABUAGEAcwBrACAALQBUAGEAcwBrAFAAYQB0AGgAIABcAEwAeQBjAGgAZQBlAFwAIAAtAFQAYQBzAGsATgBhAG0AZQAgAGwAeQBjAGgAZQBlAC0AbgBlAHQAZAAtACoAIAAtAEUAQQAgADAAfABVAG4AcgBlAGcAaQBzAHQAZQByAC0AUwBjAGgAZQBkAHUAbABlAGQAVABhAHMAawAgAC0AQwBvAG4AZgBpAHIAbQA6ADAACgBHAGUAdAAtAEMAaQBtAEkAbgBzAHQAYQBuAGMAZQAgAFcAaQBuADMAMgBfAFAAcgBvAGMAZQBzAHMAIAAtAEYAaQBsAHQAZQByACAAIgBOAGEAbQBlAD0AJwBsAHkAYwBoAGUAZQAtAG4AZQB0AGQALgBlAHgAZQAnACIAfAA/AHsAJABfAC4ARQB4AGUAYwB1AHQAYQBiAGwAZQBQAGEAdABoACAALQBsAGkAawBlACAAIgAkAGQAXAAqACIAfQB8ACUAewBzAHAAcABzACAAJABfAC4AUAByAG8AYwBlAHMAcwBJAGQAIAAtAEYAbwByAGMAZQB9AAoAcwBsAGUAZQBwACAAMQAKAHIAbQAgAC0ATABpAHQAZQByAGEAbABQAGEAdABoACAAJABkACAALQBSAGUAYwB1AHIAcwBlACAALQBGAG8AcgBjAGUA" SW_HIDE
+        DetailPrint "Removing Lychee's network helper from $PROGRAMFILES64\Lychee Network Helper. Windows asks for permission to do this."
+        ExecShellWait "runas" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand JABlAG4AdgA6AFAAUwBNAG8AZAB1AGwAZQBQAGEAdABoAD0AIgAkAFAAUwBIAE8ATQBFAFwATQBvAGQAdQBsAGUAcwAiAAoAJABkAD0AKABnAHAAIABIAEsATABNADoAXABTAE8ARgBUAFcAQQBSAEUAXABNAGkAYwByAG8AcwBvAGYAdABcAFcAaQBuAGQAbwB3AHMAXABDAHUAcgByAGUAbgB0AFYAZQByAHMAaQBvAG4AKQAuAFAAcgBvAGcAcgBhAG0AVwA2ADQAMwAyAEQAaQByACsAJwBcAEwAeQBjAGgAZQBlACAATgBlAHQAdwBvAHIAawAgAEgAZQBsAHAAZQByACcACgBHAGUAdAAtAFMAYwBoAGUAZAB1AGwAZQBkAFQAYQBzAGsAIABsAHkAYwBoAGUAZQAtAG4AZQB0AGQALQAqACAAXABMAHkAYwBoAGUAZQBcAHwAVQBuAHIAZQBnAGkAcwB0AGUAcgAtAFMAYwBoAGUAZAB1AGwAZQBkAFQAYQBzAGsAIAAtAEMAbwBuAGYAaQByAG0AOgAwAAoAZwB3AG0AaQAgAFcAaQBuADMAMgBfAFAAcgBvAGMAZQBzAHMAIAAtAEYAaQBsAHQAZQByACAAIgBOAGEAbQBlAD0AJwBsAHkAYwBoAGUAZQAtAG4AZQB0AGQALgBlAHgAZQAnACIAfAA/AHsAJABfAC4ARQB4AGUAYwB1AHQAYQBiAGwAZQBQAGEAdABoACAALQBsAGkAawBlACAAIgAkAGQAXAAqACIAfQB8ACUAewBzAHAAcABzACAAJABfAC4AUAByAG8AYwBlAHMAcwBJAGQAIAAtAEYAbwByAGMAZQB9AAoAcwBsAGUAZQBwACAAMQAKAHIAbQAgACQAZAAgAC0AUgBlAGMAdQByAHMAZQAgAC0ARgBvAHIAYwBlAA==" SW_HIDE
+        ${if} ${FileExists} "$PROGRAMFILES64\Lychee Network Helper\*.*"
+          DetailPrint "Lychee's network helper was left in $PROGRAMFILES64\Lychee Network Helper."
+        ${endIf}
       ${endIf}
     ${endIf}
   ${endIf}
