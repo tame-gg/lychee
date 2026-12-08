@@ -171,9 +171,10 @@ func policyAdapters() ([]policyAdapter, error) {
 }
 
 // readPolicy returns the rules and routes in the kernel that match ours:
-// rule 5200 from all to main with suppress_prefixlength 1, rule 5201 from one
-// address to a table in our range, and any default route in our range. On an
-// error it still returns what it read, so a cleanup can remove that much.
+// rule 32700 from all to main with suppress_prefixlength 1, rule 32701 from
+// one address to a table in our range, and any default route in our range.
+// On an error it still returns what it read, so a cleanup can remove that
+// much.
 func readPolicy() (rules []policyRule, routes []policyRoute, err error) {
 	var errs []error
 	for _, v6 := range []bool{false, true} {
@@ -240,10 +241,10 @@ func ourRoute(r netlink.Route, v6 bool) (policyRoute, bool) {
 }
 
 // applyPolicy never leaves an address pointing at its table without the
-// 5200 rule in front of it: without that rule, traffic from the address to
-// the LAN would go through the gateway. So the 5200 rule is added first and
-// deleted last, and a family whose 5200 rule could not be added gets no new
-// 5201 rules. Stale rules and routes are deleted before new ones are added,
+// 32700 rule in front of it: without that rule, traffic from the address to
+// the LAN would go through the gateway. So the 32700 rule is added first and
+// deleted last, and a family whose 32700 rule could not be added gets no new
+// 32701 rules. Stale rules and routes are deleted before new ones are added,
 // so a delete can never remove the route that replaced it.
 func applyPolicy(addRules, delRules []policyRule, addRoutes, delRoutes []policyRoute) error {
 	var errs []error

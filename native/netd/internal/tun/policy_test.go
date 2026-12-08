@@ -71,10 +71,10 @@ func TestPlanPolicyTwoAdapters(t *testing.T) {
 			{Table: 52003, Index: 3, Gateway: ip("10.0.0.1")},
 			{Table: 52003, V6: true, Index: 3, Gateway: ip("fe80::2")},
 		})
-	if got := rules[0].String(); got != "ip -4 rule pref 5200 from all lookup main suppress_prefixlength 1" {
+	if got := rules[0].String(); got != "ip -4 rule pref 32700 from all lookup main suppress_prefixlength 1" {
 		t.Errorf("main rule: %q", got)
 	}
-	if got := rules[2].String(); got != "ip -4 rule pref 5201 from 192.168.1.10 lookup 52002" {
+	if got := rules[2].String(); got != "ip -4 rule pref 32701 from 192.168.1.10 lookup 52002" {
 		t.Errorf("source rule: %q", got)
 	}
 	if got := routes[1].String(); got != "ip -6 route default via fe80::1 ifindex 2 table 52002" {

@@ -12,22 +12,28 @@ import (
 // adapter's own address would leave through the TUN, and gVisor would reset
 // it. Source-address policy rules keep those replies on their adapter:
 //
-//   - Rule 5200 looks up the main table but skips routes of /1 or shorter.
+//   - Rule 32700 looks up the main table but skips routes of /1 or shorter.
 //     Longer routes, such as the LAN's and Docker's, still win; the capture
 //     routes and the default routes fall through to the next rules.
 //   - Each adapter's default route is copied into its own table, 52000+ifindex.
-//   - Rule 5201 sends traffic from each of the adapter's addresses to that
+//   - Rule 32701 sends traffic from each of the adapter's addresses to that
 //     table.
 //
+// Both rules sit just ahead of the main table's own rule (32766), so they
+// only change lookups that no earlier rule has decided. Rules that other
+// programs add at lower priorities keep their precedence: Tailscale's rule
+// 5270 looks up its table 52, for example, so its subnet routes and exit node
+// still win over the LAN routes in main.
+//
 // A socket that binds no address has no source when its route is chosen, so
-// it matches no 5201 rule. It reaches the main table's /1 routes and gets
+// it matches no 32701 rule. It reaches the main table's /1 routes and gets
 // 198.18.0.1 as its source, which matches none either, so capture does not
 // change. The planner is pure and has no build tag, so its tests run on every
 // OS; policy_linux.go applies the plan.
 
 const (
-	policyPrioMain   = 5200
-	policyPrioSource = 5201
+	policyPrioMain   = 32700
+	policyPrioSource = 32701
 	policyTableBase  = 52000
 	policyTableCount = 1 << 16
 	rtTableMain      = 254
@@ -48,7 +54,7 @@ type policyAdapter struct {
 }
 
 // policyRule is one ip rule. Suppress means suppress_prefixlength 1 and is
-// set only on the 5200 rule, which has no Src.
+// set only on the 32700 rule, which has no Src.
 type policyRule struct {
 	Priority int
 	V6       bool
@@ -79,8 +85,8 @@ func policyTableOwned(table int) bool {
 
 // planPolicy returns the rules and routes that keep each adapter's replies on
 // that adapter. An adapter gets a table for a family only if it has a default
-// route and at least one routable address in that family. The 5200 rule is
-// added for a family only if that family has a 5201 rule; on its own it
+// route and at least one routable address in that family. The 32700 rule is
+// added for a family only if that family has a 32701 rule; on its own it
 // changes nothing. If two adapters share an address, the lower ifindex keeps
 // it. Both results are sorted.
 func planPolicy(adapters []policyAdapter) (rules []policyRule, routes []policyRoute) {
