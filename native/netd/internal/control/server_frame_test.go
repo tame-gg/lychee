@@ -10,7 +10,7 @@ func TestFrameTooLargeCloses(t *testing.T) {
 	h := startHarness(t, nil)
 	c := h.dial()
 	c.hello()
-	c.sendRaw(append([]byte(strings.Repeat("a", 70000)), '\n'))
+	c.sendMayClose(append([]byte(strings.Repeat("a", 70000)), '\n'))
 	resp := c.mustFrame()
 	if errCode(resp) != "frame_too_large" {
 		t.Fatalf("want frame_too_large, got %v", resp)
