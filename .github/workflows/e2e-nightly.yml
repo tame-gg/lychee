@@ -12,6 +12,9 @@ on:
         description: Random chaos sequences to try
         default: '50'
 
+permissions:
+  contents: read
+
 jobs:
   e2e:
     name: E2E (${{ matrix.os }})

@@ -6,6 +6,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 # A second push to a PR makes the first run's answer irrelevant, so don't
 # spend a runner finishing it.
 concurrency:
