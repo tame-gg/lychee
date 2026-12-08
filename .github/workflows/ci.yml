@@ -27,10 +27,22 @@ jobs:
       # --ignore-scripts skips our postinstall: Electron's binary download
       # (install-electron) and electron-builder's native rebuild. Both are
       # needed to *run* the app;
-      # linting, typechecking and format-checking need only the packages
-      # themselves, and that download would otherwise dominate every run.
+      # linting, typechecking, format-checking and the unit tests need only the
+      # packages themselves, and that download would otherwise dominate every run.
       - name: Install dependencies
         run: npm ci --ignore-scripts
+
+      # For the network helper's tests, and for the unit tests of its build scripts, which read the
+      # helper's module graph with `go list`.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/netd/go.mod
+          cache-dependency-path: native/netd/go.sum
+
+      # scripts/afterInstall.test.mts runs the deb and rpm install script under fakeroot, and skips
+      # those tests without it.
+      - name: Install fakeroot
+        run: sudo apt-get update && sudo apt-get install -y fakeroot
 
       - name: Lint
         run: npm run lint
@@ -40,6 +52,21 @@ jobs:
 
       - name: Check formatting
         run: npm run format:check
+
+      - name: Unit tests
+        run: npm run test:unit
+
+      # go vet and go test of native/netd, on Linux.
+      - name: Test the network helper
+        run: npm run test:netd
+
+      # On Linux, go vet reads only the files that build for Linux; these runs read the Windows and
+      # macOS ones.
+      - name: Vet the network helper for Windows and macOS
+        working-directory: native/netd
+        run: |
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
 
   e2e:
     name: E2E (smoke)
@@ -64,6 +91,18 @@ jobs:
       # Electron needs a display even with its window hidden.
       - name: Run smoke tests
         run: xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24 -noreset" npm run test:e2e:smoke
+
+      # Connection merging, none of which is tagged @smoke: the helper's client, controller and
+      # launcher and the Network page against the fake helper in e2e/netd/, the pure tests of the
+      # Windows install, and the pinning of Lychee's own connections to their adapter.
+      # e2e/netdReal.spec.ts skips itself here; netd.yml runs it against the real helper.
+      - name: Run the connection merging tests
+        run: >-
+          xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24 -noreset"
+          npx playwright test e2e/netd*.spec.ts e2e/merge*.spec.ts e2e/networkPage.spec.ts
+          e2e/elevate.spec.ts e2e/windowsInstall.spec.ts e2e/deviceBinding.spec.ts
+        env:
+          LYCHEE_E2E_SKIP_BUILD: '1'
 
       # Packages the build the tests just made: electron-builder checks all of electron-builder.yml
       # (every OS's settings) first, so a bad option fails here instead of on a release tag.
@@ -104,5 +143,12 @@ jobs:
 
       - name: Check sparse staging files
         run: npx playwright test e2e/sparseFile.spec.ts
+        env:
+          LYCHEE_E2E_SKIP_BUILD: '1'
+
+      # Every download pins its connections to their adapter with IP_UNICAST_IF, through koffi's
+      # Windows prebuild, which the package ships without an install script.
+      - name: Check connections stay on their adapter
+        run: npx playwright test e2e/deviceBinding.spec.ts
         env:
           LYCHEE_E2E_SKIP_BUILD: '1'
