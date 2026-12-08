@@ -1,16 +1,22 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { Socket } from 'node:net'
+import { createConnection, Socket } from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { TAILSCALE_EXIT_NODE_MESSAGE } from '../src/shared/mergeMessages'
 import { DEFAULT_MERGE_SETTINGS } from '../src/shared/mergeSettings'
 import type { MergeSettings, MergeState } from '../src/shared/types'
 import {
   ADMIN_ACCOUNT_MESSAGE,
+  PERMISSION_MESSAGE,
+  SELF_CONFLICT_MESSAGE,
+  type ExistingHelper,
+  type FailedLaunch,
   type HelperExit,
   type HelperProcess,
+  type InstallResult,
   type Launcher,
-  type LaunchResult
+  type LaunchResult,
+  type RemoveResult
 } from '../src/main/network/merge/elevate'
 import {
   BUSY_MESSAGE,
@@ -19,6 +25,11 @@ import {
   STOPPED_MESSAGE,
   type MergeTiming
 } from '../src/main/network/merge/mergeController'
+import {
+  ERROR_FILE_NOT_FOUND,
+  ERROR_PIPE_BUSY,
+  WindowsError
+} from '../src/main/network/merge/windowsPipe'
 import {
   fakeNetdLaunch,
   type FakeNetdProcess,
@@ -51,11 +62,68 @@ function wrap(proc: FakeNetdProcess): HelperProcess {
   }
 }
 
+// A launched process the test ends by hand, like a prompt that outlives the launch call.
+function manualProcess(pid: number | null): {
+  process: HelperProcess
+  end: (code: number) => void
+} {
+  let ended: HelperExit | null = null
+  let resolve!: (exit: HelperExit) => void
+  const exited = new Promise<HelperExit>((done) => (resolve = done))
+  return {
+    process: {
+      pid,
+      get exit() {
+        return ended
+      },
+      exited,
+      stderr: '',
+      kill: () => {}
+    },
+    end: (code) => {
+      if (ended) return
+      ended = { code, signal: null }
+      resolve(ended)
+    }
+  }
+}
+
+// A socket factory whose connections the test can cut, after which every connect is refused:
+// a Lychee that died without sending quit.
+function severable(): { connect: (path: string) => Socket; sever: () => void } {
+  const sockets: Socket[] = []
+  let severed = false
+  return {
+    connect: (path) => {
+      if (!severed) {
+        const socket = createConnection(path)
+        sockets.push(socket)
+        return socket
+      }
+      const socket = new Socket()
+      process.nextTick(() =>
+        socket.emit('error', Object.assign(new Error('ECONNREFUSED'), { code: 'ECONNREFUSED' }))
+      )
+      return socket
+    },
+    sever: () => {
+      severed = true
+      for (const socket of sockets) socket.destroy()
+    }
+  }
+}
+
+/** A FailedLaunch is returned as is, as NativeLauncher does for a helper that exits at once. */
+type Scripted = LaunchOutcome | FailedLaunch
+
 class ScriptedLauncher implements Launcher {
   readonly processes: FakeNetdProcess[] = []
   calls = 0
-  outcomes: LaunchOutcome[] = ['serve']
+  outcomes: Scripted[] = ['serve']
   options: Partial<LaunchOptions> = {}
+  existing?: () => Promise<ExistingHelper[]>
+  install?: () => Promise<InstallResult>
+  uninstall?: () => Promise<RemoveResult>
 
   constructor(private readonly netd: NetdHarness) {}
 
@@ -68,6 +136,7 @@ class ScriptedLauncher implements Launcher {
   async launch(): Promise<LaunchResult> {
     const outcome = this.outcomes[Math.min(this.calls, this.outcomes.length - 1)]
     this.calls++
+    if (typeof outcome === 'object') return outcome
     const proc = await fakeNetdLaunch({
       helperVersion: VERSION,
       ...this.options,
@@ -265,16 +334,17 @@ test('turning merging off sends off and keeps the helper for its stats', async (
 })
 
 test.describe('launch outcomes', () => {
-  const cases: Array<[LaunchOutcome, string, string]> = [
-    ['usage', 'unavailable', 'usage: lychee-netd serve --control <path>'],
-    ['refused', 'not_installed', 'permission_denied: lychee-netd needs root'],
-    ['another_tool', 'another_tool', 'another connection-merging tool is running'],
-    ['transport_failed', 'unavailable', 'cannot create control transport'],
-    ['needs_admin', 'needs_admin', ADMIN_ACCOUNT_MESSAGE],
-    ['peer_rejected', 'unavailable', 'did not answer'],
-    ['squatted', 'unavailable', 'belongs to another process (pid 7777)']
+  // The last column: whether the switch stays on. It goes off only when the user has to act first.
+  const cases: Array<[LaunchOutcome, string, string, boolean]> = [
+    ['usage', 'unavailable', 'usage: lychee-netd serve --control <path>', true],
+    ['refused', 'not_installed', 'permission_denied: lychee-netd needs root', true],
+    ['another_tool', 'another_tool', 'another connection-merging tool is running', false],
+    ['transport_failed', 'unavailable', 'cannot create control transport', true],
+    ['needs_admin', 'needs_admin', ADMIN_ACCOUNT_MESSAGE, false],
+    ['peer_rejected', 'unavailable', 'did not answer', true],
+    ['squatted', 'unavailable', 'belongs to another process (pid 7777)', true]
   ]
-  for (const [outcome, status, message] of cases) {
+  for (const [outcome, status, message, enabled] of cases) {
     test(`${outcome} is reported as ${status}`, async ({ make }) => {
       const h = make()
       h.launcher.outcomes = [outcome]
@@ -282,7 +352,51 @@ test.describe('launch outcomes', () => {
       await h.controller.setMerging(true)
       expect(h.status()).toBe(status)
       expect(h.controller.state().message).toContain(message)
-      expect(h.stored().enabled).toBe(true)
+      expect(h.stored().enabled).toBe(enabled)
+      expect(h.controller.state().settings.enabled).toBe(enabled)
+    })
+  }
+
+  test('a helper that is not installed keeps the switch on after a start at launch', async ({
+    make
+  }) => {
+    const h = make({ settings: { enabled: true } })
+    h.launcher.outcomes = ['refused']
+    await h.controller.start()
+    expect(h.status()).toBe('not_installed')
+    expect(h.stored().enabled).toBe(true)
+  })
+
+  for (const [how, launch] of [
+    ['before the launch returns', 'failed'],
+    ['after the launch returned', 'later']
+  ] as const) {
+    test(`a prompt declined ${how} turns the switch off, and the next start does not ask again`, async ({
+      make,
+      netd
+    }) => {
+      const h = make()
+      if (launch === 'failed') {
+        h.launcher.outcomes = [
+          { kind: 'failed', status: 'needs_permission', message: PERMISSION_MESSAGE }
+        ]
+      } else {
+        // osascript, pkexec and UAC can still be prompting when the launch returns.
+        h.launcher.launch = async () => {
+          h.launcher.calls++
+          const prompt = manualProcess(null)
+          setTimeout(() => prompt.end(-128), 50)
+          return { kind: 'launched', path: netd.path, process: prompt.process }
+        }
+      }
+      await h.controller.start()
+      await h.controller.setMerging(true)
+      expect(h.status()).toBe('needs_permission')
+      expect(h.controller.state().message).toBe(PERMISSION_MESSAGE)
+      expect(h.stored().enabled).toBe(false)
+      expect(h.controller.state().settings.enabled).toBe(false)
+      await h.controller.start()
+      expect(h.launcher.calls).toBe(1)
     })
   }
 
@@ -376,6 +490,8 @@ test.describe('helper errors', () => {
     expect(h.status()).toBe('unsupported')
     expect(h.controller.state().message).toBe('no /dev/net/tun')
     expect(h.controller.state().capture).toEqual({ available: false, error: 'no /dev/net/tun' })
+    // Nothing the next start could change: the switch goes off.
+    expect(h.stored().enabled).toBe(false)
   })
 
   test('no usable adapter is an error with a plain message', async ({ make }) => {
@@ -476,10 +592,16 @@ test.describe('reconnect', () => {
     const seen = requests(h)
     fake.disconnect()
     await expect.poll(() => fake.view.session).toBe(2)
-    await expect.poll(() => h.status()).toBe('on')
+    // The state event after hello can already read 'on'; the session is set up after status.
+    await expect
+      .poll(() => h.logs.filter((line) => line.startsWith('session ready')).length)
+      .toBe(2)
+    expect(h.status()).toBe('on')
     expect(seen).toEqual(['hello', 'subscribe', 'status'])
     expect(h.controller.state().helper?.instance).toBe(instance)
-    expect(h.pushes.map((push) => push.status).slice(-2)).toEqual(['reconnecting', 'on'])
+    const statuses = h.pushes.map((push) => push.status)
+    const changes = statuses.filter((status, index) => status !== statuses[index - 1])
+    expect(changes.slice(-2)).toEqual(['reconnecting', 'on'])
   })
 
   test('a state event that stays on still pushes when autopause or capture changes', async ({
@@ -549,6 +671,34 @@ test.describe('reconnect', () => {
     expect(h.controller.state().history.down.en0).toHaveLength(2)
     expect(h.controller.state().helper).toBeNull()
     expect(h.stored().enabled).toBe(true)
+    // The rows stay for the kept history, with nothing live left in them.
+    const idle = h.controller.state()
+    expect(idle.adapters.map((adapter) => [adapter.name, adapter.present])).toEqual([
+      ['en0', true],
+      ['en7', true]
+    ])
+    for (const adapter of idle.adapters) {
+      expect(adapter).toMatchObject({
+        state: 'none',
+        state6: 'none',
+        link_in_bps: 0,
+        link_out_bps: 0,
+        relayed_in_bps: 0,
+        relayed_out_bps: 0,
+        active_flows: 0,
+        weight: 1
+      })
+    }
+    expect(idle.totals).toMatchObject({
+      link_in_bps: 0,
+      link_out_bps: 0,
+      relayed_in_bps: 0,
+      relayed_out_bps: 0,
+      active_flows: 0,
+      adapters_present: 2
+    })
+    expect(idle.helperState).toBe('off')
+    expect(idle.tun).toEqual({ name: null, open: false })
 
     await h.controller.setMerging(true)
     expect(h.launcher.calls).toBe(2)
@@ -613,6 +763,391 @@ test.describe('reconnect', () => {
     await h.controller.setMerging(true)
     expect(h.launcher.fake.view).toMatchObject({ state: 'on', excluded: ['en7'] })
     expect(h.controller.state().ipv6?.mode).toBe('off')
+  })
+
+  test('options changed while reconnecting reach the same helper once it is back', async ({
+    make,
+    netd
+  }) => {
+    const h = make({ timing: { graceMs: 5000 } })
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    const fake = h.launcher.fake
+    expect(fake.view.autopause).toBe('armed')
+    fake.setRejectPeers(true)
+    fake.disconnect()
+    await expect.poll(() => h.status()).toBe('reconnecting')
+    await h.controller.setOptions({ ipv6: 'off', autoPause: false })
+    const seen = requests(h)
+    fake.setRejectPeers(false)
+    await expect
+      .poll(() => h.logs.filter((line) => line.startsWith('session ready')).length)
+      .toBe(2)
+    expect(fake.view.session).toBe(2)
+    // The same instance: nothing is applied at hello, the next stats show what differs.
+    expect(seen).toEqual(['hello', 'subscribe', 'status'])
+    netd.clock.advance(1000)
+    await expect.poll(() => fake.view.autopause).toBe('disabled')
+    expect(seen).toEqual(['hello', 'subscribe', 'status', 'set_ipv6', 'set_autopause'])
+    netd.clock.advance(1000)
+    // One stats event before the drop, then the one after subscribe and two ticks.
+    await expect.poll(() => h.controller.state().history.down.en0?.length).toBe(4)
+    expect(h.controller.state().ipv6?.mode).toBe('off')
+    expect(h.controller.state().autopause).toEqual({ enabled: false, status: 'disabled' })
+    // Once the helper agrees, nothing is sent again; a request answered in order shows that.
+    await h.controller.setWeight('en0', 2)
+    expect(seen).toEqual([
+      'hello',
+      'subscribe',
+      'status',
+      'set_ipv6',
+      'set_autopause',
+      'set_weight'
+    ])
+  })
+
+  test('switching off while reconnecting turns the same helper off once it is back', async ({
+    make
+  }) => {
+    const h = make({ timing: { graceMs: 5000 } })
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    const fake = h.launcher.fake
+    fake.setRejectPeers(true)
+    fake.disconnect()
+    await expect.poll(() => h.status()).toBe('reconnecting')
+    await h.controller.setMerging(false)
+    expect(h.stored().enabled).toBe(false)
+    fake.setRejectPeers(false)
+    await expect.poll(() => fake.view.session).toBe(2)
+    await expect.poll(() => fake.view.state).toBe('off')
+    await expect.poll(() => h.status()).toBe('off')
+    expect(fake.view.autopause).toBe('manual_off')
+
+    await h.controller.setMerging(true)
+    expect(h.status()).toBe('on')
+    expect(h.launcher.calls).toBe(1)
+  })
+
+  test('a launched wrapper that exits 4 while attached hands over to the helper it reached', async ({
+    make,
+    netd
+  }) => {
+    const running = await netd.start({ helperVersion: VERSION, pid: process.pid })
+    const wrapper = manualProcess(4242)
+    const h = make()
+    h.launcher.launch = async () => {
+      h.launcher.calls++
+      return { kind: 'launched', path: netd.path, process: wrapper.process }
+    }
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    expect(h.status()).toBe('on')
+    // The new helper lost the lock to the one Lychee already talks to.
+    wrapper.end(4)
+    await expect
+      .poll(() => h.logs)
+      .toContain(`following the running network helper (pid ${process.pid}) instead`)
+    running.disconnect()
+    await expect.poll(() => running.view.session).toBe(2)
+    await expect.poll(() => h.status()).toBe('on')
+    expect(h.pushes.map((push) => push.status)).not.toContain('stopped')
+    expect(h.launcher.calls).toBe(1)
+  })
+
+  for (const code of [ERROR_PIPE_BUSY, ERROR_FILE_NOT_FOUND]) {
+    test(`a pipe check failing with Windows error ${code} is tried again`, async ({ make }) => {
+      const h = make({ platform: 'win32' })
+      let checks = 0
+      let failures = 2
+      const original = h.launcher.launch.bind(h.launcher)
+      h.launcher.launch = async () => {
+        const result = await original()
+        if (result.kind === 'launched') {
+          result.verify = async () => {
+            checks++
+            if (failures > 0) {
+              failures--
+              throw new WindowsError(code, 'cannot open \\\\.\\pipe\\lychee-netd-S-1-5-21-1')
+            }
+          }
+        }
+        return result
+      }
+      await h.controller.start()
+      await h.controller.setMerging(true)
+      expect(h.status()).toBe('on')
+      expect(checks).toBe(3)
+      expect(h.launcher.fake.connections).toBe(3)
+
+      failures = 1
+      h.launcher.fake.disconnect()
+      await expect.poll(() => h.launcher.fake.view.session).toBe(2)
+      await expect.poll(() => h.status()).toBe('on')
+      expect(checks).toBe(5)
+    })
+  }
+})
+
+test.describe('reattaching', () => {
+  test('a restarted controller reattaches to the helper the last session left running', async ({
+    make
+  }) => {
+    const link = severable()
+    const first = make({ connect: link.connect, timing: { graceMs: 60000 } })
+    first.launcher.options = { pid: process.pid }
+    await first.controller.start()
+    await first.controller.setMerging(true)
+    const running = first.launcher.fake
+    const instance = first.controller.state().helper?.instance
+    // The first Lychee dies: its connection drops without quit and nothing reconnects.
+    link.sever()
+    await expect.poll(() => running.view.graceRunning).toBe(true)
+    const seen: string[] = []
+    running.on('request', (req: { cmd: string }) => seen.push(req.cmd))
+
+    const second = make({
+      settings: {
+        enabled: true,
+        ipv6: 'off',
+        autoPause: false,
+        excluded: ['en7'],
+        weights: { en0: 3 }
+      }
+    })
+    second.launcher.existing = async () => [{ path: running.path }]
+    await second.controller.start()
+
+    expect(second.launcher.calls).toBe(0)
+    expect(second.status()).toBe('on')
+    expect(second.controller.state().helper).toMatchObject({ instance, pid: process.pid })
+    expect(seen).toEqual([
+      'hello',
+      'subscribe',
+      'status',
+      'set_ipv6',
+      'set_autopause',
+      'exclude',
+      'set_weight',
+      'on'
+    ])
+    expect(running.view).toMatchObject({
+      state: 'on',
+      autopause: 'disabled',
+      excluded: ['en7'],
+      weights: { en0: 3 },
+      session: 2,
+      graceRunning: false
+    })
+    expect(second.logs).toContain(
+      `reattached to the running network helper at ${running.path} (pid ${process.pid})`
+    )
+  })
+
+  test('nothing at the control path means a launch, without a wait', async ({ make, netd }) => {
+    const h = make()
+    h.launcher.existing = async () => [{ path: `${netd.path}.gone` }]
+    await h.controller.start()
+    const started = Date.now()
+    await h.controller.setMerging(true)
+    expect(Date.now() - started).toBeLessThan(1000)
+    expect(h.launcher.calls).toBe(1)
+    expect(h.status()).toBe('on')
+  })
+
+  test('a running helper of another version is told to quit, then a new one is launched', async ({
+    make,
+    netd
+  }) => {
+    const old = await netd.start({ helperVersion: '0.1.0' })
+    const h = make()
+    h.launcher.existing = async () => [{ path: netd.path }]
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    expect((await old.exited).code).toBe(0)
+    expect(h.launcher.calls).toBe(1)
+    expect(h.status()).toBe('on')
+    expect(h.launcher.fake).not.toBe(old)
+    expect(h.launcher.fake.view.state).toBe('on')
+  })
+
+  test('a launch that hits the last session helper waits for it and launches again once it is gone', async ({
+    make,
+    netd
+  }) => {
+    const running = await netd.start({ helperVersion: VERSION })
+    // Another client holds its session, so it cannot be reattached to.
+    const holder = await netd.connect()
+    await netd.hello(holder)
+    const h = make()
+    h.launcher.existing = async () => [{ path: netd.path }]
+    h.launcher.outcomes = [
+      {
+        kind: 'failed',
+        status: 'another_tool',
+        message: SELF_CONFLICT_MESSAGE,
+        selfConflict: true
+      },
+      'serve'
+    ]
+    await h.controller.start()
+    const turnedOn = h.controller.setMerging(true)
+    await expect.poll(() => h.launcher.calls).toBe(1)
+    // The first try before the launch, then at least one while waiting.
+    await running.waitForConnections(3)
+    expect(h.launcher.calls).toBe(1)
+    await holder.request({ id: 2, cmd: 'quit' })
+    expect((await running.exited).code).toBe(0)
+    await turnedOn
+    expect(h.launcher.calls).toBe(2)
+    expect(h.status()).toBe('on')
+    expect(h.launcher.fake.view.state).toBe('on')
+    expect(h.pushes.map((push) => push.status)).not.toContain('another_tool')
+    expect(h.stored().enabled).toBe(true)
+  })
+
+  test('the last session helper still running after its grace period is reported, and the switch stays on', async ({
+    make,
+    netd
+  }) => {
+    await netd.start({ helperVersion: VERSION })
+    const holder = await netd.connect()
+    await netd.hello(holder)
+    const h = make()
+    h.launcher.existing = async () => [{ path: netd.path }]
+    h.launcher.outcomes = [
+      { kind: 'failed', status: 'another_tool', message: SELF_CONFLICT_MESSAGE, selfConflict: true }
+    ]
+    await h.controller.start()
+    const started = Date.now()
+    await h.controller.setMerging(true)
+    expect(Date.now() - started).toBeGreaterThanOrEqual(2800)
+    expect(h.status()).toBe('another_tool')
+    expect(h.controller.state().message).toBe(SELF_CONFLICT_MESSAGE)
+    expect(h.launcher.calls).toBe(1)
+    expect(h.stored().enabled).toBe(true)
+  })
+})
+
+test.describe('setup', () => {
+  for (const status of ['not_installed', 'out_of_date'] as const) {
+    test(`turning merging on runs the setup step once when the helper is ${status}`, async ({
+      make
+    }) => {
+      const h = make()
+      let installs = 0
+      h.launcher.install = async () => {
+        installs++
+        return { kind: 'installed' }
+      }
+      h.launcher.outcomes = [
+        { kind: 'failed', status, message: 'the network helper is not set up' },
+        'serve'
+      ]
+      await h.controller.start()
+      await h.controller.setMerging(true)
+      expect(installs).toBe(1)
+      expect(h.launcher.calls).toBe(2)
+      expect(h.status()).toBe('on')
+      const statuses = h.pushes.map((push) => push.status)
+      expect(statuses.filter((value, index) => value !== statuses[index - 1])).toEqual([
+        'off',
+        'starting',
+        'on'
+      ])
+    })
+  }
+
+  test('a start at launch never runs the setup step; Set up runs it and starts combining', async ({
+    make
+  }) => {
+    const h = make({ settings: { enabled: true } })
+    let installs = 0
+    h.launcher.install = async () => {
+      installs++
+      return { kind: 'installed' }
+    }
+    h.launcher.outcomes = [
+      { kind: 'failed', status: 'not_installed', message: 'the network helper is not set up' },
+      'serve'
+    ]
+    await h.controller.start()
+    expect(installs).toBe(0)
+    expect(h.status()).toBe('not_installed')
+    expect(h.stored().enabled).toBe(true)
+
+    await h.controller.installHelper()
+    expect(installs).toBe(1)
+    expect(h.launcher.calls).toBe(2)
+    expect(h.status()).toBe('on')
+  })
+
+  test('a declined setup turns the switch off and is not retried', async ({ make }) => {
+    const h = make()
+    let installs = 0
+    h.launcher.install = async () => {
+      installs++
+      return { kind: 'failed', status: 'needs_permission', message: PERMISSION_MESSAGE }
+    }
+    h.launcher.outcomes = [
+      { kind: 'failed', status: 'not_installed', message: 'the network helper is not set up' }
+    ]
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    expect(installs).toBe(1)
+    expect(h.launcher.calls).toBe(1)
+    expect(h.status()).toBe('needs_permission')
+    expect(h.stored().enabled).toBe(false)
+    await h.controller.start()
+    expect(installs).toBe(1)
+    expect(h.launcher.calls).toBe(1)
+  })
+
+  test('Set up with the switch off sets up only', async ({ make }) => {
+    const h = make()
+    let installs = 0
+    h.launcher.install = async () => {
+      installs++
+      return { kind: 'installed' }
+    }
+    await h.controller.start()
+    await h.controller.installHelper()
+    expect(installs).toBe(1)
+    expect(h.launcher.calls).toBe(0)
+    expect(h.status()).toBe('off')
+  })
+
+  test('removing the helper stops it, switches combining off and removes it', async ({ make }) => {
+    const h = make()
+    let removals = 0
+    h.launcher.uninstall = async () => {
+      removals++
+      return { kind: 'removed' }
+    }
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    const fake = h.launcher.fake
+    await h.controller.removeHelper()
+    expect(fake.view.exited).toBe(true)
+    expect((await h.launcher.processes[0].exited).code).toBe(0)
+    expect(removals).toBe(1)
+    expect(h.status()).toBe('off')
+    expect(h.stored().enabled).toBe(false)
+    expect(h.controller.state().helper).toBeNull()
+
+    h.launcher.uninstall = async () => ({
+      kind: 'failed',
+      status: 'needs_permission',
+      message: PERMISSION_MESSAGE
+    })
+    await expect(h.controller.removeHelper()).rejects.toThrow(PERMISSION_MESSAGE)
+  })
+
+  test('a launcher without a setup step refuses Set up and Remove', async ({ make }) => {
+    const h = make()
+    await h.controller.start()
+    await expect(h.controller.installHelper()).rejects.toThrow('needs no setup')
+    await expect(h.controller.removeHelper()).rejects.toThrow('not installed separately')
   })
 })
 

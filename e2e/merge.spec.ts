@@ -174,7 +174,26 @@ test('a helper that exits with a code is stopped, with that code mapped and the 
     'Helper stopped unexpectedly: another connection-merging tool is running'
   )
   expect(state.history.down.en0).toHaveLength(2)
+  // A stopped helper is not something the user has to fix first, so the switch stays on.
   expect(state.settings.enabled).toBe(true)
+  // The rows stay, so the kept history still has its order, but show nothing live.
+  expect(state.adapters.map((adapter) => [adapter.name, adapter.present])).toEqual([
+    ['en0', true],
+    ['en7', true]
+  ])
+  for (const adapter of state.adapters) {
+    expect(adapter).toMatchObject({
+      state: 'none',
+      state6: 'none',
+      link_in_bps: 0,
+      link_out_bps: 0,
+      relayed_in_bps: 0,
+      relayed_out_bps: 0,
+      active_flows: 0
+    })
+  }
+  expect(state.totals).toMatchObject({ link_in_bps: 0, link_out_bps: 0, active_flows: 0 })
+  expect(state.tun).toEqual({ name: null, open: false })
 })
 
 test('quit sends quit before the app exits, and a held quit still ends within 3s', async ({
