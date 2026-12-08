@@ -127,7 +127,14 @@ jobs:
           # -dvv: plain -dv leaves the Authority lines out.
           codesign -dvv "$app" 2>&1 | grep -E "^(Signature|Authority|TeamIdentifier|Runtime)"
           codesign --verify --strict -vv "$helper"
-          codesign -dvv "$helper" 2>&1 | grep -E "^(Signature|Authority|TeamIdentifier|CodeDirectory)"
+          helper_sig=$(codesign -dvv "$helper" 2>&1)
+          grep -E "^(Signature|Authority|TeamIdentifier|CodeDirectory)" <<< "$helper_sig"
+          # Go's linker ad-hoc signs every darwin/arm64 binary, and that signature verifies too, so
+          # only its flag shows that electron-builder never signed the helper.
+          if grep -E "^CodeDirectory .*linker-signed" <<< "$helper_sig" > /dev/null; then
+            echo "::error::$helper has only the Go linker's signature: electron-builder did not sign it"
+            exit 1
+          fi
           app_archs=$(lipo -archs "$app/Contents/MacOS/Lychee")
           helper_archs=$(lipo -archs "$helper")
           echo "app $app_archs, helper $helper_archs"
@@ -137,11 +144,11 @@ jobs:
           fi
           if [ -n "$MAC_CERTIFICATE_P12_BASE64" ]; then
             codesign -dvv "$app" 2>&1 | grep "^Authority=Developer ID Application" > /dev/null
-            if ! codesign -dvv "$helper" 2>&1 | grep "^Authority=Developer ID Application" > /dev/null; then
+            if ! grep "^Authority=Developer ID Application" <<< "$helper_sig" > /dev/null; then
               echo "::error::$helper is not signed with the Developer ID certificate"
               exit 1
             fi
-            if ! codesign -dvv "$helper" 2>&1 | grep -E "^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime" > /dev/null; then
+            if ! grep -E "^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime" <<< "$helper_sig" > /dev/null; then
               echo "::error::$helper is signed without the hardened runtime"
               exit 1
             fi

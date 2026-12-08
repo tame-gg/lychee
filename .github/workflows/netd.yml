@@ -101,7 +101,15 @@ jobs:
             local app=$1 arch=$2
             local helper=$app/Contents/Resources/helper/lychee-netd
             codesign --verify --strict -vv "$helper"
-            codesign -dvv "$helper" 2>&1 | grep -E '^(Signature|Authority|TeamIdentifier|CodeDirectory)'
+            local sig
+            sig=$(codesign -dvv "$helper" 2>&1)
+            grep -E '^(Signature|Authority|TeamIdentifier|CodeDirectory)' <<< "$sig"
+            # Go's linker ad-hoc signs every darwin/arm64 binary, and that signature verifies too, so
+            # only its flag shows that electron-builder never signed the helper.
+            if grep -E '^CodeDirectory .*linker-signed' <<< "$sig" > /dev/null; then
+              echo "::error::$helper has only the Go linker's signature: electron-builder did not sign it"
+              return 1
+            fi
             local app_archs helper_archs
             app_archs=$(lipo -archs "$app/Contents/MacOS/Lychee")
             helper_archs=$(lipo -archs "$helper")
