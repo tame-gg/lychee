@@ -9,9 +9,9 @@ import {
   readdirSync,
   statSync
 } from 'node:fs'
+import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { extractFile } from '@electron/asar'
 import { Arch } from 'electron-builder'
 import { HELPER_MANIFEST } from './before-pack.mjs'
 import { WINTUN_DLL_SHA256 } from './fetch-wintun.mjs'
@@ -20,6 +20,14 @@ import { netdBinaryName, netdTarget } from './netd-target.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+
+// app.asar is written by the @electron/asar that app-builder-lib pins, which Lychee does not
+// depend on directly. Load that same copy through electron-builder, so reading the archive does
+// not rely on npm hoisting it to the top of node_modules.
+const appBuilderLib = createRequire(
+  createRequire(import.meta.url).resolve('electron-builder')
+).resolve('app-builder-lib')
+const { extractFile } = createRequire(appBuilderLib)('@electron/asar')
 
 const ELF_MACHINE = { x64: 0x3e, arm64: 0xb7 }
 const MACHO_CPUTYPE = { x64: 0x01000007, arm64: 0x0100000c }
