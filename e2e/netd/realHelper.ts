@@ -296,7 +296,7 @@ export async function adapterExists(name: string): Promise<boolean> {
 }
 
 // The helper's Linux policy rules (priorities 32700 and 32701), which a crash leaves behind
-// until the next `on` or `cleanup`.
+// until the helper next starts, or until `cleanup`.
 export async function policyRules(): Promise<string[]> {
   const rules: string[] = []
   for (const family of ['-4', '-6']) {
