@@ -1,7 +1,7 @@
 name: netd
 
 # The network helper (lychee-netd) on macOS and Linux runners:
-# - its Go tests under the race detector on macOS (ci.yml runs them on Linux on every PR);
+# - its Go tests under the race detector on macOS (ci.yml runs them on Linux on every PR to main);
 # - the macOS packages, with the helper in each app checked for a valid signature and the app's
 #   architecture, which `codesign --verify --deep` on the app does not check;
 # - Lychee's own launcher and controller driving the real helper as root (e2e/netdReal.spec.ts),
@@ -19,6 +19,10 @@ on:
       - 'src/shared/merge*'
       - 'electron-builder.yml'
       - 'build/**'
+      # An electron-builder upgrade can change how the helper is packed and signed, and the
+      # real-helper tests run on the Playwright these pin.
+      - 'package.json'
+      - 'package-lock.json'
       - 'e2e/netd*'
       - 'e2e/netd/**'
       - 'e2e/netdReal.spec.ts'
