@@ -15,6 +15,11 @@ const TOKEN_QUERY = 0x0008
 const TOKEN_USER = 1
 const INVALID_HANDLE = BigInt.asUintN(64, -1n)
 const ADMINISTRATORS_SID = 'S-1-5-32-544'
+const STILL_ACTIVE = 259
+// QueryFullProcessImageNameW takes the buffer size in characters; 32767 is the longest path.
+const IMAGE_PATH_CHARS = 32768
+// How long pipeServerIdentity waits for a busy pipe to offer an instance before its one retry.
+const PIPE_BUSY_WAIT_MS = 2000
 
 export const ERROR_FILE_NOT_FOUND = 2
 export const ERROR_ACCESS_DENIED = 5
@@ -39,6 +44,9 @@ interface Native {
   closeHandle: KoffiFunction
   openProcess: KoffiFunction
   getNamedPipeServerProcessId: KoffiFunction
+  waitNamedPipe: KoffiFunction
+  queryFullProcessImageName: KoffiFunction
+  getExitCodeProcess: KoffiFunction
   localFree: KoffiFunction
   openProcessToken: KoffiFunction
   getTokenInformation: KoffiFunction
@@ -66,6 +74,15 @@ function load(): Promise<Native> {
       ),
       getNamedPipeServerProcessId: kernel32.func(
         'int __stdcall GetNamedPipeServerProcessId(void *pipe, _Out_ uint32_t *pid)'
+      ),
+      waitNamedPipe: kernel32.func(
+        'int __stdcall WaitNamedPipeW(const char16_t *name, uint32_t timeout)'
+      ),
+      queryFullProcessImageName: kernel32.func(
+        'int __stdcall QueryFullProcessImageNameW(void *process, uint32_t flags, void *name, _Inout_ uint32_t *size)'
+      ),
+      getExitCodeProcess: kernel32.func(
+        'int __stdcall GetExitCodeProcess(void *process, _Out_ uint32_t *code)'
       ),
       localFree: kernel32.func('void * __stdcall LocalFree(void *memory)'),
       openProcessToken: advapi32.func(
@@ -114,12 +131,34 @@ function processUserSid(lib: Native, pid: number): string {
   }
 }
 
+function openPipe(lib: Native, path: string): { handle: unknown; error: number } {
+  const handle = lib.createFile(path, GENERIC_READ | GENERIC_WRITE, 0, null, OPEN_EXISTING, 0, null)
+  if (lib.address(handle) !== INVALID_HANDLE) return { handle, error: 0 }
+  return { handle: null, error: lib.getLastError() }
+}
+
+// WaitNamedPipeW blocks its thread until an instance is free, so it runs on koffi's worker thread
+// and never on Electron's main thread. Its result is not needed: the caller tries the pipe again
+// either way, and that attempt reports the error.
+function waitForInstance(lib: Native, path: string, timeoutMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    lib.waitNamedPipe.async(path, timeoutMs, () => resolve())
+  })
+}
+
+// The server answers each client on its own pipe instance and creates the next one only after the
+// last was taken, so a client that comes right after another one (Lychee's own connection, or a
+// probe) can find every instance busy. ERROR_PIPE_BUSY is retried once, after waiting up to 2 s for
+// an instance.
 export async function pipeServerIdentity(path: string): Promise<{ pid: number; sid: string }> {
   const lib = await load()
-  const handle = lib.createFile(path, GENERIC_READ | GENERIC_WRITE, 0, null, OPEN_EXISTING, 0, null)
-  if (lib.address(handle) === INVALID_HANDLE) {
-    throw new WindowsError(lib.getLastError(), `cannot open ${path}`)
+  let opened = openPipe(lib, path)
+  if (opened.error === ERROR_PIPE_BUSY) {
+    await waitForInstance(lib, path, PIPE_BUSY_WAIT_MS)
+    opened = openPipe(lib, path)
   }
+  if (opened.error !== 0) throw new WindowsError(opened.error, `cannot open ${path}`)
+  const handle = opened.handle
   try {
     const pidOut = [0]
     if (!lib.getNamedPipeServerProcessId(handle, pidOut)) {
@@ -130,6 +169,68 @@ export async function pipeServerIdentity(path: string): Promise<{ pid: number; s
   } finally {
     lib.closeHandle(handle)
   }
+}
+
+// A process opened for PROCESS_QUERY_LIMITED_INFORMATION, which an unelevated process is granted on
+// an elevated one of the same user. Holding the handle keeps the pid from being reused, so the exit
+// code read through it is that process's own.
+export interface ProcessHandle {
+  readonly pid: number
+  readonly imagePath: string
+  // null while the process runs.
+  exitCode(): number | null
+  close(): void
+}
+
+function imagePathOf(lib: Native, process: unknown, pid: number): string {
+  const buffer = Buffer.alloc(IMAGE_PATH_CHARS * 2)
+  const size = [IMAGE_PATH_CHARS]
+  if (!lib.queryFullProcessImageName(process, 0, buffer, size)) {
+    throw new WindowsError(lib.getLastError(), `cannot read the program of process ${pid}`)
+  }
+  return buffer.toString('utf16le', 0, size[0] * 2)
+}
+
+export async function openProcess(pid: number): Promise<ProcessHandle> {
+  const lib = await load()
+  const process = lib.openProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+  if (lib.address(process) === 0n) {
+    throw new WindowsError(lib.getLastError(), `cannot open process ${pid}`)
+  }
+  let imagePath: string
+  try {
+    imagePath = imagePathOf(lib, process, pid)
+  } catch (error) {
+    lib.closeHandle(process)
+    throw error
+  }
+  let closed = false
+  return {
+    pid,
+    imagePath,
+    exitCode() {
+      if (closed) throw new Error(`process ${pid} is no longer watched`)
+      const code = [0]
+      if (!lib.getExitCodeProcess(process, code)) {
+        throw new WindowsError(lib.getLastError(), `cannot read the exit code of process ${pid}`)
+      }
+      // A process that really exits with 259 looks alive until its handle is gone; lychee-netd's
+      // exit codes are 0 to 6.
+      return code[0] === STILL_ACTIVE ? null : code[0]
+    },
+    close() {
+      if (closed) return
+      closed = true
+      lib.closeHandle(process)
+    }
+  }
+}
+
+// The full Win32 path of the program a process runs, read with PROCESS_QUERY_LIMITED_INFORMATION.
+export async function processImagePath(pid: number): Promise<string> {
+  const handle = await openProcess(pid)
+  handle.close()
+  return handle.imagePath
 }
 
 export interface WindowsIdentity {
