@@ -1,0 +1,73 @@
+name: netd Windows
+
+# The Windows helper install (L-7) on a real Windows machine: the Go tests, the install, launch and
+# removal that scripts/netd-windows-ci.mts drives through Lychee's own launcher, the pure tests in
+# e2e/windowsInstall.spec.ts with their Windows-only cases, and the single-NIC smoke test of the
+# helper itself. Shipped builds keep Windows combining off until the manual Windows 11 checklist in
+# the PR has passed too; this job cannot show a UAC prompt.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'native/netd/**'
+      - 'src/main/network/merge/**'
+      - 'scripts/netd-windows-ci.mts'
+      - 'scripts/build-netd.mjs'
+      - 'scripts/fetch-wintun.mjs'
+      - 'e2e/windowsInstall.spec.ts'
+      - 'build/installer.nsh'
+      - '.github/workflows/netd-windows.yml'
+
+permissions:
+  contents: read
+
+# A second push to a PR makes the first run's answer irrelevant, so don't spend a runner on it.
+concurrency:
+  group: netd-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows helper install
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/netd/go.mod
+          cache-dependency-path: native/netd/go.sum
+
+      # The scripts and tests run Lychee's TypeScript under Node; neither Electron nor the native
+      # rebuild is needed. koffi ships its Windows prebuild in the package.
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      # Also fetches wintun.dll and its license with the pinned hash and signature check.
+      - name: Build lychee-netd.exe
+        run: node scripts/build-netd.mjs --target win-x64
+
+      - name: Test native/netd
+        working-directory: native/netd
+        run: go test ./...
+
+      - name: Pure tests of the Windows install
+        run: npx playwright test e2e/windowsInstall.spec.ts
+        env:
+          LYCHEE_E2E_SKIP_BUILD: '1'
+
+      - name: Install, launch from a filtered token, and remove the helper
+        run: node --experimental-strip-types scripts/netd-windows-ci.mts
+
+      # Windows PowerShell must not inherit PowerShell 7's module path from the runner.
+      - name: Single-NIC smoke test
+        shell: cmd
+        run: |
+          set "PSModulePath="
+          powershell -NoProfile -ExecutionPolicy Bypass -File native\netd\scripts\windows-smoke.ps1
