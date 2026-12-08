@@ -1,16 +1,20 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { writeNotices } from './netd-notices.mjs'
 
 // Cross-compiles native/netd into build/netd/<electron-builder os>-<arch>/ for every packaged
 // target, with no cgo so the binaries carry no host dependency. The output directory names use
 // electron-builder's ${os}-${arch} vocabulary so extraResources can copy them directly (L-2).
+// Every output directory also gets THIRD-PARTY-NOTICES-netd.md, which ships as
+// resources/helper/THIRD-PARTY-NOTICES-netd.md.
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const netdDir = join(root, 'native', 'netd')
 const outRoot = join(root, 'build', 'netd')
 const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+const NOTICES = 'THIRD-PARTY-NOTICES-netd.md'
 
 // Each target maps a Go GOOS/GOARCH to electron-builder's directory name.
 const targets = [
@@ -28,6 +32,19 @@ if (requested && !known.some((dir) => requested.has(dir))) {
   process.exit(1)
 }
 const selected = requested ? targets.filter((t) => requested.has(t.dir)) : targets
+
+// The notices cover the modules linked on every target, so one file serves all of them. It is
+// generated once per run, before any build, and fails the run if a module ships no license.
+const notices = join(outRoot, NOTICES)
+try {
+  const modules = writeNotices(notices)
+  console.log(
+    `wrote build/netd/${NOTICES} (${modules.length} Go modules and the Go standard library)`
+  )
+} catch (error) {
+  console.error(error instanceof Error ? error.message : error)
+  process.exit(1)
+}
 
 for (const t of selected) {
   const outDir = join(outRoot, t.dir)
@@ -53,6 +70,7 @@ for (const t of selected) {
       env: { ...process.env, CGO_ENABLED: '0', GOOS: t.goos, GOARCH: t.goarch }
     }
   )
+  copyFileSync(notices, join(outDir, NOTICES))
   if (t.dir === 'win-x64') {
     ensureWintun(outDir, requested !== null)
   }
@@ -68,6 +86,7 @@ if (!requested || requested.has('win-arm64')) {
     join(armDir, 'UNSUPPORTED'),
     'lychee-netd is not built for Windows arm64 yet; the Network page shows "Unsupported here".\n'
   )
+  copyFileSync(notices, join(armDir, NOTICES))
 }
 
 console.log('build-netd: done')
