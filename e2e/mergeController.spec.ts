@@ -121,6 +121,36 @@ function severable(): {
   }
 }
 
+// A launcher step held until the test releases it, like an administrator prompt nobody has
+// answered yet. Each call's start and end go into `events`, in the order they happen.
+interface HeldStep<T> {
+  readonly calls: number
+  run: () => Promise<T>
+  release: (result: T) => void
+}
+
+function heldStep<T>(name: string, events: string[]): HeldStep<T> {
+  const waiting: Array<(result: T) => void> = []
+  let calls = 0
+  return {
+    get calls() {
+      return calls
+    },
+    run: async () => {
+      calls++
+      events.push(`${name} start`)
+      const result = await new Promise<T>((resolve) => waiting.push(resolve))
+      events.push(`${name} end`)
+      return result
+    },
+    release: (result) => {
+      const resolve = waiting.shift()
+      if (!resolve) throw new Error(`no ${name} call is waiting`)
+      resolve(result)
+    }
+  }
+}
+
 function exitNodeStatus(): string {
   return readFileSync(
     join(__dirname, '../src/main/network/merge/fixtures/tailscale-exit-node-on.json'),
@@ -1500,6 +1530,237 @@ test.describe('setup', () => {
     await turnedOn
     expect(h.launcher.calls).toBe(2)
     expect(h.status()).toBe('on')
+  })
+
+  test('Remove asked for while Set up waits on its prompt runs after it, and combining does not start', async ({
+    make
+  }) => {
+    const h = make({ settings: { enabled: true } })
+    const events: string[] = []
+    const install = heldStep<InstallResult>('install', events)
+    const uninstall = heldStep<RemoveResult>('uninstall', events)
+    h.launcher.install = install.run
+    h.launcher.uninstall = uninstall.run
+    h.launcher.outcomes = [
+      { kind: 'failed', status: 'not_installed', message: 'the network helper is not set up' },
+      'serve'
+    ]
+    await h.controller.start()
+    expect(h.status()).toBe('not_installed')
+    const setup = h.controller.installHelper()
+    await expect.poll(() => install.calls).toBe(1)
+    const removal = h.controller.removeHelper()
+    await sleep(200)
+    expect(uninstall.calls).toBe(0)
+    expect(h.stored().enabled).toBe(false)
+    const answered = h.pushes.length
+    install.release({ kind: 'installed' })
+    await setup
+    await expect.poll(() => uninstall.calls).toBe(1)
+    uninstall.release({ kind: 'removed' })
+    await removal
+    expect(events).toEqual(['install start', 'install end', 'uninstall start', 'uninstall end'])
+    // The setup found the switch off, so nothing was launched after it.
+    expect(h.launcher.calls).toBe(1)
+    expect(h.launcher.processes).toHaveLength(0)
+    expect(h.pushes.length).toBeGreaterThan(answered)
+    expect(h.pushes.slice(answered).filter((push) => push.status !== 'off')).toEqual([])
+    expect(h.controller.state()).toMatchObject({
+      status: 'off',
+      helper: null,
+      settings: { enabled: false }
+    })
+    expect(h.stored().enabled).toBe(false)
+  })
+
+  test('Set up asked for while the helper is being removed waits for the removal', async ({
+    make
+  }) => {
+    const h = make()
+    const events: string[] = []
+    const install = heldStep<InstallResult>('install', events)
+    const uninstall = heldStep<RemoveResult>('uninstall', events)
+    h.launcher.install = install.run
+    h.launcher.uninstall = uninstall.run
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    const removal = h.controller.removeHelper()
+    await expect.poll(() => uninstall.calls).toBe(1)
+    const setup = h.controller.installHelper()
+    await sleep(200)
+    expect(install.calls).toBe(0)
+    // The waiting setup has not shown itself starting over the removal.
+    expect(h.status()).toBe('off')
+    uninstall.release({ kind: 'removed' })
+    await removal
+    await expect.poll(() => install.calls).toBe(1)
+    install.release({ kind: 'installed' })
+    await setup
+    expect(events).toEqual(['uninstall start', 'uninstall end', 'install start', 'install end'])
+    expect(h.launcher.calls).toBe(1)
+    expect(h.status()).toBe('off')
+    expect(h.stored().enabled).toBe(false)
+  })
+
+  test('a second Set up while one waits on its prompt gets its outcome, without a second prompt', async ({
+    make
+  }) => {
+    const h = make({ settings: { enabled: true } })
+    const events: string[] = []
+    const install = heldStep<InstallResult>('install', events)
+    h.launcher.install = install.run
+    h.launcher.outcomes = [
+      { kind: 'failed', status: 'not_installed', message: 'the network helper is not set up' },
+      'serve'
+    ]
+    await h.controller.start()
+    const first = h.controller.installHelper()
+    await expect.poll(() => install.calls).toBe(1)
+    const second = h.controller.installHelper()
+    await sleep(200)
+    expect(install.calls).toBe(1)
+    install.release({ kind: 'installed' })
+    await second
+    // The second request settled only once the first had started combining.
+    expect(h.status()).toBe('on')
+    await first
+    expect(events).toEqual(['install start', 'install end'])
+    expect(h.launcher.calls).toBe(2)
+  })
+
+  test('Set up asked for during a removal that fails runs once, after the failure', async ({
+    make
+  }) => {
+    const h = make()
+    const events: string[] = []
+    const install = heldStep<InstallResult>('install', events)
+    const uninstall = heldStep<RemoveResult>('uninstall', events)
+    h.launcher.install = install.run
+    h.launcher.uninstall = uninstall.run
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    const removal = h.controller.removeHelper()
+    await expect.poll(() => uninstall.calls).toBe(1)
+    const setup = h.controller.installHelper()
+    await sleep(200)
+    expect(install.calls).toBe(0)
+    uninstall.release({ kind: 'failed', status: 'needs_permission', message: PERMISSION_MESSAGE })
+    await expect(removal).rejects.toThrow(PERMISSION_MESSAGE)
+    await expect.poll(() => install.calls).toBe(1)
+    install.release({ kind: 'installed' })
+    await setup
+    await sleep(100)
+    expect(events).toEqual(['uninstall start', 'uninstall end', 'install start', 'install end'])
+    expect(h.status()).toBe('off')
+    expect(h.stored().enabled).toBe(false)
+  })
+
+  test('Set up asked for while Remove waits for a start runs after the removal', async ({
+    make
+  }) => {
+    const h = make()
+    const events: string[] = []
+    const install = heldStep<InstallResult>('install', events)
+    const uninstall = heldStep<RemoveResult>('uninstall', events)
+    h.launcher.install = install.run
+    h.launcher.uninstall = uninstall.run
+    const launch = h.launcher.launch.bind(h.launcher)
+    let launching = false
+    let go!: () => void
+    const held = new Promise<void>((resolve) => (go = resolve))
+    h.launcher.launch = async () => {
+      launching = true
+      await held
+      return launch()
+    }
+    await h.controller.start()
+    const turnedOn = h.controller.setMerging(true)
+    await expect.poll(() => launching).toBe(true)
+    const removal = h.controller.removeHelper()
+    const setup = h.controller.installHelper()
+    await sleep(200)
+    expect(uninstall.calls).toBe(0)
+    expect(install.calls).toBe(0)
+    go()
+    await expect.poll(() => uninstall.calls).toBe(1)
+    await sleep(100)
+    expect(install.calls).toBe(0)
+    uninstall.release({ kind: 'removed' })
+    await removal
+    await expect.poll(() => install.calls).toBe(1)
+    install.release({ kind: 'installed' })
+    await setup
+    await turnedOn
+    expect(events).toEqual(['uninstall start', 'uninstall end', 'install start', 'install end'])
+    expect(h.launcher.calls).toBe(1)
+    expect(h.controller.state()).toMatchObject({ status: 'off', helper: null })
+    expect(h.stored().enabled).toBe(false)
+  })
+
+  test('a second Remove while one waits for Set up gets its outcome, without a second prompt', async ({
+    make
+  }) => {
+    const h = make()
+    const events: string[] = []
+    const install = heldStep<InstallResult>('install', events)
+    const uninstall = heldStep<RemoveResult>('uninstall', events)
+    h.launcher.install = install.run
+    h.launcher.uninstall = uninstall.run
+    await h.controller.start()
+    const setup = h.controller.installHelper()
+    await expect.poll(() => install.calls).toBe(1)
+    const outcomes = Promise.allSettled([h.controller.removeHelper(), h.controller.removeHelper()])
+    install.release({ kind: 'installed' })
+    await setup
+    await expect.poll(() => uninstall.calls).toBe(1)
+    await sleep(200)
+    expect(uninstall.calls).toBe(1)
+    uninstall.release({ kind: 'failed', status: 'needs_permission', message: PERMISSION_MESSAGE })
+    for (const outcome of await outcomes) {
+      expect(outcome).toMatchObject({ status: 'rejected', reason: { message: PERMISSION_MESSAGE } })
+    }
+    expect(events).toEqual(['install start', 'install end', 'uninstall start', 'uninstall end'])
+  })
+
+  test('quitting while Set up waits for a removal shows no setup prompt', async ({ make }) => {
+    const h = make()
+    const events: string[] = []
+    const install = heldStep<InstallResult>('install', events)
+    const uninstall = heldStep<RemoveResult>('uninstall', events)
+    h.launcher.install = install.run
+    h.launcher.uninstall = uninstall.run
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    const removal = h.controller.removeHelper()
+    await expect.poll(() => uninstall.calls).toBe(1)
+    const setup = h.controller.installHelper()
+    await h.controller.shutdown()
+    uninstall.release({ kind: 'removed' })
+    await removal
+    await sleep(100)
+    expect(install.calls).toBe(0)
+    await setup
+    expect(events).toEqual(['uninstall start', 'uninstall end'])
+  })
+
+  test('quitting while Remove waits for Set up shows no removal prompt', async ({ make }) => {
+    const h = make()
+    const events: string[] = []
+    const install = heldStep<InstallResult>('install', events)
+    const uninstall = heldStep<RemoveResult>('uninstall', events)
+    h.launcher.install = install.run
+    h.launcher.uninstall = uninstall.run
+    await h.controller.start()
+    const setup = h.controller.installHelper()
+    await expect.poll(() => install.calls).toBe(1)
+    const removal = h.controller.removeHelper()
+    await h.controller.shutdown()
+    install.release({ kind: 'installed' })
+    await setup
+    await sleep(100)
+    expect(uninstall.calls).toBe(0)
+    await removal
+    expect(events).toEqual(['install start', 'install end'])
   })
 
   test('a launcher without a setup step refuses Set up and Remove', async ({ make }) => {
