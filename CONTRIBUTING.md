@@ -32,7 +32,11 @@ npm run test:netd
 npm run test:e2e:smoke
 ```
 
-CI runs these checks on every pull request, with formatting checked rather than applied — if it flags something, `npm run format` fixes it. `.github/workflows/ci.yml` runs lint, typecheck, the format check, the unit tests, the helper's Go tests and `go vet` for its Windows and macOS builds, then the e2e smoke suite and the specs of the network helper, combining, the Network page, elevation and connection pinning, and packages a Linux build. A pull request that touches the network helper (`native/netd`, its build and packaging scripts, `src/main/network`, `electron-builder.yml`, `build/` or the helper's e2e specs) also runs `.github/workflows/netd.yml`: the Go tests on macOS with the race detector, the macOS packages with a signature and architecture check of the helper inside them, the real-helper e2e on macOS and Linux, and the Linux root smoke test. `.github/workflows/netd-windows.yml` installs, starts and removes the helper on a Windows runner.
+CI runs these checks on every pull request, with formatting checked rather than applied — if it flags something, `npm run format` fixes it. The workflows in `.github/workflows`:
+
+- `ci.yml`, on every pull request: lint, typecheck, the format check, the unit tests, the helper's Go tests and `go vet` for its Windows and macOS builds; the e2e smoke suite and the connection-merging specs, which need no real helper; a Linux package; and on Windows, the torrent engine and connection pinning.
+- `netd.yml`, when a pull request touches the network helper (`native/netd`, its build and packaging scripts, `src/main/network`, the merge files in `src/shared`, `electron-builder.yml`, `build/` or the helper's e2e specs): the Go tests on macOS with the race detector, both macOS packages with a signature and architecture check of the helper inside each, the real-helper spec on macOS and Linux, and the Linux root smoke test.
+- `netd-windows.yml`, when one touches the helper or its Windows install: the Go tests on Windows, and the helper installed, started and removed on a Windows runner.
 
 `main` takes changes by pull request only: direct pushes and force-pushes are rejected, and CI has to be green before a PR can merge.
 
