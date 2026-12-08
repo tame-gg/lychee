@@ -246,22 +246,42 @@ function place(outDir, arch, zip) {
   console.log(`fetch-wintun: wrote ${licensePath}`)
 }
 
+function windowsPowerShell() {
+  return join(
+    process.env.SystemRoot || 'C:\\Windows',
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe'
+  )
+}
+
+// Runs the check in System32's Windows PowerShell with its own modules. A build started from
+// PowerShell 7 (GitHub's Windows runner, for one) passes down a PSModulePath that makes
+// powershell.exe pick PowerShell 7's copy of Microsoft.PowerShell.Security, which it cannot load,
+// so Get-AuthenticodeSignature fails. Windows treats environment names case-insensitively, so
+// every spelling of PSModulePath is dropped.
 function assertAuthenticode(dllPath) {
   if (process.platform !== 'win32') return
   const command = [
     "$ErrorActionPreference = 'Stop'",
+    "Import-Module (Join-Path $PSHOME 'Modules\\Microsoft.PowerShell.Security')",
     '$sig = Get-AuthenticodeSignature -LiteralPath $env:WINTUN_DLL',
     'if ($sig.Status -ne \'Valid\') { throw "Authenticode status is $($sig.Status) for $env:WINTUN_DLL" }',
     '$subject = [string]$sig.SignerCertificate.Subject',
     "if ($subject -notlike '*WireGuard LLC*') { throw \"Authenticode signer is '$subject', expected WireGuard LLC\" }",
     'Write-Output $subject'
   ].join('\n')
+  const env = { ...process.env, WINTUN_DLL: dllPath }
+  for (const name of Object.keys(env)) {
+    if (name.toUpperCase() === 'PSMODULEPATH') delete env[name]
+  }
   const subject = execFileSync(
-    'powershell.exe',
+    windowsPowerShell(),
     ['-NoProfile', '-NonInteractive', '-Command', command],
     {
       encoding: 'utf8',
-      env: { ...process.env, WINTUN_DLL: dllPath },
+      env,
       windowsHide: true
     }
   ).trim()
