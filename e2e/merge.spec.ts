@@ -153,6 +153,10 @@ test('a helper that exits with a code is stopped, with that code mapped and the 
   lychee,
   netd
 }) => {
+  test.skip(
+    process.platform === 'win32',
+    'the exit report is a file beside the Unix socket; a Windows control channel is a named pipe'
+  )
   const fake = await netd.start({ helperVersion: version })
   await lychee.api.setMerging(true)
   await expect.poll(async () => ((await lychee.api.mergeState()) as MergeState).status).toBe('on')

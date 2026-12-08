@@ -21,6 +21,7 @@ export class FakeClock {
   private current: number
   private nextId = 1
   private timers: Scheduled[] = []
+  private advancing = false
 
   /** Appendix B's hello happens at 1760000000000; the helper started 500 ms earlier. */
   constructor(start = 1759999999500) {
@@ -29,6 +30,10 @@ export class FakeClock {
 
   now(): number {
     return this.current
+  }
+
+  get isAdvancing(): boolean {
+    return this.advancing
   }
 
   setTimeout(fn: () => void, ms: number): FakeTimer {
@@ -56,6 +61,7 @@ export class FakeClock {
   advance(ms: number): void {
     if (!Number.isFinite(ms) || ms < 0) throw new Error(`bad advance ${ms}`)
     const target = this.current + ms
+    this.advancing = true
     for (;;) {
       const next = this.timers
         .filter((t) => t.due <= target)
@@ -64,9 +70,15 @@ export class FakeClock {
       this.timers = this.timers.filter((t) => t.id !== next.id)
       // Never move backwards: a timer that was already overdue (after jumpTo) fires at "now".
       if (next.due > this.current) this.current = next.due
-      next.fn()
+      try {
+        next.fn()
+      } catch (error) {
+        this.advancing = false
+        throw error
+      }
     }
     this.current = target
+    this.advancing = false
   }
 
   /** Advances until `now()` equals `ts`, firing timers on the way. */
