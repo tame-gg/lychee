@@ -33,6 +33,8 @@ type realEngine struct {
 	samplers  map[string]*linkSampler
 	stop      chan struct{}
 	lastTick  time.Time
+	discover  func([]string, map[string]float64) ([]nics.Nic, []nics.Skip, error)
+	octets    func(int) (uint64, uint64, bool)
 }
 
 func newRealEngine() *realEngine {
@@ -48,6 +50,8 @@ func newRealEngine() *realEngine {
 		overrides: map[string]float64{},
 		samplers:  map[string]*linkSampler{},
 		stop:      make(chan struct{}),
+		discover:  nics.DiscoverNicsDetailed,
+		octets:    nics.Octets,
 	}
 	return e
 }
@@ -96,9 +100,10 @@ func (e *realEngine) tickLoop() {
 		case <-e.stop:
 			return
 		case now := <-t.C:
-			e.sched.Tick(now.Sub(last))
+			dt := now.Sub(last)
+			e.sched.Tick(dt)
 			last = now
-			e.sampleExcluded()
+			e.sampleExcluded(dt)
 		}
 	}
 }
@@ -115,7 +120,7 @@ func (e *realEngine) rescan() {
 	}
 	e.mu.Unlock()
 
-	found, skipped, err := nics.DiscoverNicsDetailed(nil, weights)
+	found, skipped, err := e.discover(nil, weights)
 	if err != nil {
 		return
 	}
@@ -126,12 +131,12 @@ func (e *realEngine) rescan() {
 		}
 	}
 	e.sched.Update(included)
-	for name := range weights {
-		e.sched.SetWeightOverride(name, weights[name])
-	}
 
 	sig := discoverySignature(found, skipped)
 	e.mu.Lock()
+	for name, w := range e.overrides {
+		e.sched.SetWeightOverride(name, w)
+	}
 	e.lastNics = found
 	e.skipped = skipped
 	if sig != e.discSig {
@@ -157,7 +162,8 @@ func discoverySignature(found []nics.Nic, skipped []nics.Skip) string {
 	return b.String()
 }
 
-func (e *realEngine) sampleExcluded() {
+func (e *realEngine) sampleExcluded(dt time.Duration) {
+	sec := dt.Seconds()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	live := map[string]bool{}
@@ -172,14 +178,14 @@ func (e *realEngine) sampleExcluded() {
 			e.samplers[n.Name] = s
 		}
 		s.idx = n.Index
-		in, out, ok := nics.Octets(n.Index)
+		in, out, ok := e.octets(n.Index)
 		if !ok {
 			s.primed, s.inRate, s.outRate = false, 0, 0
 			continue
 		}
-		if s.primed && in >= s.inPrev && out >= s.outPrev {
-			s.inRate = float64(in - s.inPrev)
-			s.outRate = float64(out - s.outPrev)
+		if s.primed && sec > 0 && in >= s.inPrev && out >= s.outPrev {
+			s.inRate = float64(in-s.inPrev) / sec
+			s.outRate = float64(out-s.outPrev) / sec
 		}
 		s.inPrev, s.outPrev, s.primed = in, out, true
 	}
@@ -229,6 +235,7 @@ func (e *realEngine) Adapters() []control.AdapterInfo {
 		if n.IP6 != nil {
 			a.IP6 = n.IP6.String()
 		}
+		a.Description = n.Desc
 		if _, ok := e.overrides[n.Name]; ok {
 			a.WeightMode = "manual"
 		}
@@ -274,11 +281,18 @@ func (e *realEngine) V6Mode() engine.V6Mode     { return e.bal.V6Mode() }
 func (e *realEngine) V6Allowed() bool           { return e.bal.V6Allowed() }
 func (e *realEngine) V6State() string           { return e.bal.V6State() }
 
-func (e *realEngine) knownLocked(name string) bool {
+func (e *realEngine) discoveredLocked(name string) bool {
 	for _, n := range e.lastNics {
 		if n.Name == name {
 			return true
 		}
+	}
+	return false
+}
+
+func (e *realEngine) knownLocked(name string) bool {
+	if e.discoveredLocked(name) {
+		return true
 	}
 	for _, s := range e.skipped {
 		if s.Name == name {
@@ -304,13 +318,10 @@ func (e *realEngine) SetExcluded(name string, excluded bool) error {
 
 func (e *realEngine) SetWeight(name string, weight float64, auto bool) error {
 	e.mu.Lock()
-	_, hasOverride := e.overrides[name]
-	e.mu.Unlock()
-	if !hasOverride && !e.sched.HasSlot(name) {
+	defer e.mu.Unlock()
+	if _, ok := e.overrides[name]; !ok && !e.discoveredLocked(name) && !e.sched.HasSlot(name) {
 		return control.ErrUnknownAdapter
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	if auto {
 		delete(e.overrides, name)
 		e.sched.ClearWeightOverride(name)
