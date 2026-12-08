@@ -213,6 +213,10 @@ export class MergeController {
   private gate: Promise<NetdClient | null> | null = null
   // The running gate may run the setup step, because the user asked for combining.
   private gateInteractive = false
+  // Set up and Remove, each from the request until it settles. Each waits for one of the other
+  // kind that was asked for first, so their administrator prompts never run at the same time.
+  private setup: Promise<void> | null = null
+  private removing: Promise<void> | null = null
   // The helper is being stopped and removed; a start waits for that.
   private removal: Promise<void> | null = null
   private pendingOn = 0
@@ -376,9 +380,26 @@ export class MergeController {
   // after a Lychee update changed it. That asks for an administrator password. Combining then
   // starts if the switch is on. A failure is reported through the status, as for a launch. While
   // a helper is in session, the switch and the status stay as they are and a failure is logged.
+  // A removal asked for first ends before the setup starts.
   async installHelper(): Promise<void> {
     if (this.shuttingDown) return
     if (!this.options.launcher.install) throw new Error('The network helper needs no setup here')
+    // A second request while one runs gets its outcome, not a second prompt.
+    if (this.setup) return this.setup
+    const setup = this.setUpAndStart(this.removing)
+    this.setup = setup
+    try {
+      await setup
+    } finally {
+      if (this.setup === setup) this.setup = null
+    }
+  }
+
+  private async setUpAndStart(removing: Promise<void> | null): Promise<void> {
+    // A removal asked for first ends before this prompt appears, so the two prompts and their
+    // statuses never interleave. Whether it worked does not matter here.
+    await removing?.catch(() => undefined)
+    if (this.shuttingDown) return
     // A helper already in session keeps running through the setup, and its status stays shown.
     if (!this.session()) {
       this.commandFailure = null
@@ -415,21 +436,39 @@ export class MergeController {
   }
 
   // Stops the helper and removes what the setup step installed. Combining is switched off, since
-  // it cannot start without the helper. Throws when the removal fails.
+  // it cannot start without the helper. A setup asked for first ends before the removal starts.
+  // Throws when the removal fails.
   async removeHelper(): Promise<void> {
     const uninstall = this.options.launcher.uninstall
     if (this.shuttingDown) return
     if (!uninstall) throw new Error('The network helper is not installed separately here')
     // A second request while one runs gets its outcome, not a second prompt.
-    if (this.removal) return this.removal
+    if (this.removing) return this.removing
+    const removing = this.remove(() => uninstall.call(this.options.launcher), this.setup)
+    this.removing = removing
+    try {
+      await removing
+    } finally {
+      if (this.removing === removing) this.removing = null
+    }
+  }
+
+  private async remove(
+    uninstall: () => Promise<RemoveResult>,
+    setup: Promise<void> | null
+  ): Promise<void> {
     this.log('removing the network helper')
     this.exitNodeBlocked = false
     this.commandFailure = null
     await this.saveSettings({ ...this.settings, enabled: false })
+    // A setup asked for first ends before this prompt appears. With the switch now off, it does
+    // not start combining when it succeeds.
+    await setup?.catch(() => undefined)
     // A start or a reconnect in progress settles first. With the switch off, a start stops before
     // its next launch or prompt.
     while (this.gate) await this.gate.catch(() => null)
-    const removal = this.stopAndRemove(() => uninstall.call(this.options.launcher))
+    if (this.shuttingDown) return
+    const removal = this.stopAndRemove(uninstall)
     // A start asked for from here on waits for the removal, and then finds the helper gone.
     this.removal = removal
     try {
