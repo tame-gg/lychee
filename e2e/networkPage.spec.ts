@@ -88,6 +88,13 @@ unit.describe('status text', () => {
       hint: 'Use Restart helper to start it again.',
       detail: 'Another connection-merging tool is running'
     })
+    // With no reason, nothing is repeated at all.
+    expect(mergeStatusView({ status: 'stopped', message: 'Helper stopped unexpectedly' })).toEqual({
+      label: 'Helper stopped',
+      tone: 'error',
+      hint: 'Use Restart helper to start it again.',
+      detail: null
+    })
     expect(
       mergeStatusView({
         status: 'stopped',
@@ -549,7 +556,7 @@ const OUTCOMES: {
     word: 'Helper stopped',
     role: 'alert',
     hint: 'Use Restart helper to start it again.',
-    detail: 'Helper stopped unexpectedly',
+    detail: null,
     on: true,
     timeout: 10_000
   },

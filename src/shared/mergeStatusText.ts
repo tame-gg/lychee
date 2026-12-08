@@ -92,9 +92,9 @@ const STARTING_PROMPT_HINT = 'Your computer may ask for an administrator’s pas
 // The Restart helper button is offered only while combining is switched on.
 const STOPPED_SWITCHED_OFF_HINT = 'Switch Combine connections on to start it again.'
 
-// The controller's STOPPED_MESSAGE, followed by why the helper ended. The label already says
-// that it stopped, so only the reason is worth repeating.
-const STOPPED_PREFIX = /^Helper stopped unexpectedly:\s*/i
+// The controller's STOPPED_MESSAGE, on its own or followed by why the helper ended. The label
+// already says that it stopped, so only the reason is worth repeating.
+const STOPPED_PREFIX = /^Helper stopped unexpectedly(?::\s*|$)/i
 
 export type MergeStatusFacts = Pick<MergeState, 'status' | 'message'> &
   Partial<Pick<MergeState, 'helper' | 'autopause' | 'totals' | 'adapters' | 'settings'>>
