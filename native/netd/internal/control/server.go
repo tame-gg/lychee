@@ -3,6 +3,7 @@ package control
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net"
 	"runtime"
@@ -216,14 +217,44 @@ func (s *Server) logf(level, format string, args ...any) {
 	s.emitLog(level, line)
 }
 
+// acceptLoop hands each connection to handleConn until the listener is
+// closed or the server shuts down. Any other Accept error is logged and
+// retried after a pause that starts at 50 ms and doubles up to 1 s, so one
+// failed accept cannot leave the helper unable to take the client's next
+// connection.
 func (s *Server) acceptLoop() {
 	ln := s.cfg.Listener
+	var delay time.Duration
 	for {
 		nc, err := ln.Accept()
-		if err != nil {
+		if err == nil {
+			delay = 0
+			go s.handleConn(nc)
+			continue
+		}
+		if errors.Is(err, net.ErrClosed) {
 			return
 		}
-		go s.handleConn(nc)
+		select {
+		case <-s.shutdown:
+			return
+		case <-s.done:
+			return
+		default:
+		}
+		delay = min(max(2*delay, 50*time.Millisecond), time.Second)
+		// logf would touch the session, which only runLoop may do. Write the
+		// line to stderr here and let runLoop pass it on through Log.
+		line := sprintfLine("accept failed: %v", err)
+		io.WriteString(s.cfg.Stderr, line+"\n")
+		s.Log("warn", line)
+		select {
+		case <-time.After(delay):
+		case <-s.shutdown:
+			return
+		case <-s.done:
+			return
+		}
 	}
 }
 

@@ -12,11 +12,14 @@ func xmlEscape(s string) string {
 	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;").Replace(s)
 }
 
+// TaskXML is the scheduled task that lets Lychee start the elevated helper
+// without a UAC prompt. The task has no triggers, so it runs only when
+// Lychee starts it, never at sign-in, and Task Scheduler does not restart
+// the helper after it exits.
 func TaskXML(user, exe, control string) string {
 	return `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>Starts Lychee's network helper (lychee-netd) at sign-in.</Description></RegistrationInfo>
-  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>` + xmlEscape(user) + `</UserId><Delay>PT10S</Delay></LogonTrigger></Triggers>
+  <RegistrationInfo><Description>Starts Lychee's network helper (lychee-netd) when Lychee asks.</Description></RegistrationInfo>
   <Principals><Principal id="Author"><UserId>` + xmlEscape(user) + `</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
@@ -24,8 +27,7 @@ func TaskXML(user, exe, control string) string {
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
     <AllowHardTerminate>true</AllowHardTerminate>
-    <StartWhenAvailable>true</StartWhenAvailable>
-    <RestartOnFailure><Interval>PT1M</Interval><Count>5</Count></RestartOnFailure>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
     <Enabled>true</Enabled>
   </Settings>
   <Actions Context="Author"><Exec><Command>` + xmlEscape(exe) + `</Command><Arguments>serve --control ` + xmlEscape(control) + `</Arguments></Exec></Actions>
