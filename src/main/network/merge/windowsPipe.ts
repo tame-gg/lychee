@@ -214,8 +214,8 @@ export async function openProcess(pid: number): Promise<ProcessHandle> {
       if (!lib.getExitCodeProcess(process, code)) {
         throw new WindowsError(lib.getLastError(), `cannot read the exit code of process ${pid}`)
       }
-      // A process that really exits with 259 looks alive until its handle is gone; lychee-netd's
-      // exit codes are 0 to 6.
+      // A process that exits with 259 (STILL_ACTIVE) would look alive for good; lychee-netd's exit
+      // codes are 0 to 6.
       return code[0] === STILL_ACTIVE ? null : code[0]
     },
     close() {
