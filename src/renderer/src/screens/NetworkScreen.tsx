@@ -7,7 +7,17 @@ import { HeroBand } from '../components/HeroBand'
 import { MERGE_ROW_GRID_COLUMNS, MergeNetworkRow } from '../components/MergeNetworkRow'
 import { ScreenFooter } from '../components/ScreenFooter'
 import { ThroughputChart } from '../components/ThroughputChart'
-import { Button } from '../components/ui/button'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle
+} from '../components/ui/alert-dialog'
+import { Button, buttonVariants } from '../components/ui/button'
 import { Switch } from '../components/ui/switch'
 import { useFormatSpeed } from '../hooks/useFormatSpeed'
 import { useNetworkVisuals } from '../hooks/useNetworkVisuals'
@@ -20,6 +30,14 @@ const TONE_CLASS: Record<MergeTone, string> = {
   idle: 'text-muted-foreground',
   attention: 'text-[var(--color-usb-text)]',
   error: 'text-destructive'
+}
+
+/** An IPC failure as the user should read it, without Electron's wrapper. */
+function failureText(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).replace(
+    /^Error invoking remote method '[^']+': (Error: )?/,
+    ''
+  )
 }
 
 const sectionLabelClass =
@@ -72,11 +90,36 @@ export function NetworkScreen(): React.JSX.Element {
     busy: false,
     note: null
   })
+  // The macOS setup step, and its removal, which both wait on an administrator prompt.
+  const [setup, setSetup] = useState<{ busy: boolean; error: string | null }>({
+    busy: false,
+    error: null
+  })
+  const [removal, setRemoval] = useState<{
+    open: boolean
+    busy: boolean
+    error: string | null
+  }>({ open: false, busy: false, error: null })
+  // Without per-device binding (Linux before 5.7) the helper captures Lychee's own downloads too.
+  const [bindingSupported, setBindingSupported] = useState(true)
 
   useEffect(() => {
     document.title = 'Lychee — Network'
     return () => {
       document.title = 'Lychee'
+    }
+  }, [])
+
+  useEffect(() => {
+    let current = true
+    window.lychee.deviceBindingSupported().then(
+      (supported) => {
+        if (current) setBindingSupported(supported)
+      },
+      () => {}
+    )
+    return () => {
+      current = false
     }
   }, [])
 
@@ -95,22 +138,25 @@ export function NetworkScreen(): React.JSX.Element {
     ? formatSpeed(merging.totals!.link_in_bps).split(' ')
     : ['—', undefined]
   const problem = status.tone === 'attention' || status.tone === 'error'
-  const error = repair.error ?? mergeError
+  const error = repair.error ?? setup.error ?? mergeError
+  // Only macOS installs the helper in a separate step, which these buttons run.
+  const separateSetup = window.lychee.platform === 'darwin'
+  const restartable =
+    merging.settings.enabled && (merging.status === 'stopped' || merging.status === 'unavailable')
+  const setupLabel = !separateSetup
+    ? null
+    : merging.status === 'not_installed'
+      ? 'Set up network helper'
+      : merging.status === 'out_of_date'
+        ? 'Update network helper'
+        : null
 
   const exportDiagnostics = (): void => {
     setDiagnostics({ busy: true, note: null })
     void window.lychee
       .exportDiagnostics()
       .then((saved) => setDiagnostics({ busy: false, note: saved ? 'Diagnostics saved' : null }))
-      .catch((error: unknown) =>
-        setDiagnostics({
-          busy: false,
-          note: (error instanceof Error ? error.message : String(error)).replace(
-            /^Error invoking remote method '[^']+': (Error: )?/,
-            ''
-          )
-        })
-      )
+      .catch((error: unknown) => setDiagnostics({ busy: false, note: failureText(error) }))
   }
 
   const runRepair = (): void => {
@@ -118,15 +164,24 @@ export function NetworkScreen(): React.JSX.Element {
     mergeBackend
       .repairNetwork()
       .then(() => setRepair({ busy: false, error: null }))
-      .catch((error: unknown) =>
-        setRepair({
-          busy: false,
-          error: (error instanceof Error ? error.message : String(error)).replace(
-            /^Error invoking remote method '[^']+': (Error: )?/,
-            ''
-          )
-        })
-      )
+      .catch((error: unknown) => setRepair({ busy: false, error: failureText(error) }))
+  }
+
+  // How the setup went shows in the status; only a refusal to run it at all lands here.
+  const runSetup = (): void => {
+    setSetup({ busy: true, error: null })
+    mergeBackend
+      .installHelper()
+      .then(() => setSetup({ busy: false, error: null }))
+      .catch((error: unknown) => setSetup({ busy: false, error: failureText(error) }))
+  }
+
+  const runRemoval = (): void => {
+    setRemoval({ open: true, busy: true, error: null })
+    mergeBackend
+      .removeHelper()
+      .then(() => setRemoval({ open: false, busy: false, error: null }))
+      .catch((error: unknown) => setRemoval({ open: true, busy: false, error: failureText(error) }))
   }
 
   return (
@@ -168,12 +223,16 @@ export function NetworkScreen(): React.JSX.Element {
             ).map(({ row, visual }) => ({
               solid: visual.solid,
               label: visual.name,
-              speedBytesPerSec: row.adapter?.link_in_bps
+              speedBytesPerSec: running ? row.adapter?.link_in_bps : undefined
             }))}
             muted={!running}
             paused={running && !merged}
           />
-          <div className="flex min-w-[130px] shrink-0 flex-col gap-[7px]">
+          <div
+            role="group"
+            aria-label="Combined speed"
+            className="flex min-w-[130px] shrink-0 flex-col gap-[7px]"
+          >
             <BigStat
               label="TOTAL ↓"
               value={downValue}
@@ -222,7 +281,7 @@ export function NetworkScreen(): React.JSX.Element {
         </div>
       </HeroBand>
 
-      {(status.hint || error) && (
+      {(status.hint || error || restartable || setupLabel) && (
         <div
           role={problem || error ? 'alert' : 'status'}
           className={`flex items-start gap-2 border-b-[0.5px] border-border px-5 py-2.5 text-[12px] leading-[1.4] ${
@@ -235,7 +294,37 @@ export function NetworkScreen(): React.JSX.Element {
               className={`mt-px size-3.5 shrink-0 ${status.tone === 'error' || error ? 'text-destructive' : 'text-[var(--swatch-amber)]'}`}
             />
           )}
-          <span>{error ?? status.hint}</span>
+          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <span>{error ?? status.hint}</span>
+            {!error && status.detail && (
+              <span className="text-[11.5px] leading-[1.35] text-muted-foreground">
+                {status.detail}
+              </span>
+            )}
+          </div>
+          {restartable && (
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              className="shrink-0"
+              onClick={() => setMerging(true)}
+            >
+              Restart helper
+            </Button>
+          )}
+          {setupLabel && (
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              className="shrink-0"
+              disabled={setup.busy}
+              onClick={runSetup}
+            >
+              {setupLabel}
+            </Button>
+          )}
         </div>
       )}
       {merging.status === 'off' && !merging.helper && (
@@ -274,7 +363,9 @@ export function NetworkScreen(): React.JSX.Element {
               key={row.id}
               row={row}
               visual={visuals[index]}
+              live={running}
               lycheeBytesPerSec={lycheeSpeeds.get(row.id) ?? 0}
+              showLycheeShare={bindingSupported}
               onSwitch={(enabled) => {
                 if (
                   enabled &&
@@ -348,15 +439,23 @@ export function NetworkScreen(): React.JSX.Element {
               already split a file across the connections you pick, and they do that with combining
               switched off.
             </p>
+            {!bindingSupported && (
+              <p>
+                On this system Lychee’s own downloads are combined too, so per-network limits and
+                the Lychee share are approximate.
+              </p>
+            )}
             <p>
               It stays off until you switch Combine connections on. Combining is for Mac and Linux
-              only. On Mac and the Linux AppImage, turning it on asks for an administrator password
-              each time; Linux deb and rpm installs need nothing extra. You can say no. Combining
-              stays off, and Lychee’s downloads are unchanged.
+              only. On Mac, the first time asks for an administrator password, and again after an
+              update changes the network helper. The Linux AppImage asks each time; Linux deb and
+              rpm installs need nothing extra. You can say no. Combining stays off, and Lychee’s
+              downloads are unchanged.
             </p>
             <p>
-              Switch Combine connections off to stop. If the network seems stuck afterwards, switch
-              combining off and use Repair network settings. That clears routes the helper added.
+              While combining is on, closing the window keeps Lychee in the tray. Switch Combine
+              connections off to stop. If the network seems stuck afterwards, switch combining off
+              and use Repair network settings. That clears routes the helper added.
             </p>
             <p>
               Each connection can see the traffic sent through it, including part of the DNS
@@ -409,8 +508,56 @@ export function NetworkScreen(): React.JSX.Element {
           >
             {repair.busy ? 'Repairing…' : 'Repair network settings'}
           </Button>
+          {separateSetup && (
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              disabled={removal.busy}
+              onClick={() => setRemoval({ open: true, busy: false, error: null })}
+            >
+              Remove network helper
+            </Button>
+          )}
         </span>
       </ScreenFooter>
+
+      <AlertDialog
+        open={removal.open}
+        onOpenChange={(open) => {
+          if (!removal.busy) setRemoval({ open, busy: false, error: null })
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Remove network helper?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Combining switches off, and the network helper and the rule that lets it start without
+              a password are removed from this Mac. That asks for an administrator password.
+              Switching Combine connections on later sets it up again.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            {removal.error && (
+              <p role="alert" className="text-[13px] text-destructive">
+                {removal.error}
+              </p>
+            )}
+            <AlertDialogCancel disabled={removal.busy}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={removal.busy}
+              className={buttonVariants({ variant: 'destructive', size: 'sm' })}
+              onClick={(event) => {
+                // Stays open until the removal is done, and open if it fails.
+                event.preventDefault()
+                runRemoval()
+              }}
+            >
+              {removal.busy ? 'Removing…' : 'Remove helper'}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   )
 }
