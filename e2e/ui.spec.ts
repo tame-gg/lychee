@@ -456,6 +456,39 @@ test.describe('settings @smoke', () => {
       .not.toHaveProperty('interfaceSize')
   })
 
+  test('About credits net-merge and opens the third-party notices', async ({ lychee }) => {
+    // The OS default app may be missing for the file: then its folder is shown instead.
+    await lychee.evaluateMain(({ shell }) => {
+      const calls: string[] = []
+      ;(globalThis as Record<string, unknown>).__notices = calls
+      shell.openPath = async (path: string) => {
+        calls.push(`open ${path}`)
+        return calls.length > 1 ? 'No application knows how to open it' : ''
+      }
+      shell.showItemInFolder = (path: string) => void calls.push(`show ${path}`)
+    }, null)
+    const calls = (): Promise<string[]> =>
+      lychee.evaluateMain(() => (globalThis as Record<string, unknown>).__notices as string[], null)
+    const page = lychee.page
+    await page.getByRole('button', { name: 'About Lychee' }).click()
+    await expect(
+      page.getByText('Connection merging engine ported from net-merge by Rohit Mahto, MIT license.')
+    ).toBeVisible()
+    await expect(page.getByRole('link', { name: 'net-merge' })).toHaveAttribute(
+      'href',
+      'https://github.com/rohit267/net-merge'
+    )
+    const notices = page.getByRole('button', { name: 'Third-party notices' })
+    await notices.click()
+    // A development build has the helper's notices only after `npm run build:netd`.
+    await expect
+      .poll(calls)
+      .toEqual([expect.stringMatching(/^open .*(THIRD-PARTY-NOTICES-netd\.md|NOTICE)$/)])
+    const file = (await calls())[0].slice('open '.length)
+    await notices.click()
+    await expect.poll(calls).toEqual([`open ${file}`, `open ${file}`, `show ${file}`])
+  })
+
   test('a broken settings file falls back to what a fresh install shows', async ({
     lychee,
     dirs

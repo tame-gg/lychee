@@ -19,6 +19,12 @@ export interface MergeBackend {
   setMergeNetwork: (id: string, enabled: boolean) => Promise<void>
   setMergeWeight: (id: string, weight: number | 'auto') => Promise<void>
   repairNetwork: () => Promise<void>
+  /** The setup step where the OS needs one (macOS): installs or updates the helper, then starts
+   * combining if it is switched on. How it went shows in the state. */
+  installHelper: () => Promise<void>
+  /** Stops the helper, switches combining off and removes what the setup step installed. Throws
+   * when the removal fails. */
+  removeHelper: () => Promise<void>
 }
 
 /** The real one: the MergeController in the main process, over IPC. */
@@ -31,7 +37,9 @@ export function lycheeMergeBackend(): MergeBackend {
     setMergeOptions: (patch) => api.setMergeOptions(patch),
     setMergeNetwork: (id, enabled) => api.setMergeNetwork(id, enabled),
     setMergeWeight: (id, weight) => api.setMergeWeight(id, weight),
-    repairNetwork: () => api.repairNetwork()
+    repairNetwork: () => api.repairNetwork(),
+    installHelper: () => api.installMergeHelper(),
+    removeHelper: () => api.removeMergeHelper()
   }
 }
 
