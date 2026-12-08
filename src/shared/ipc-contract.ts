@@ -32,6 +32,10 @@ export interface IpcContract {
   /** Opens a download's file (a torrent's folder) with the OS default. False when it's gone or
    * nothing could open it. */
   openDownload: { args: [id: string]; result: boolean }
+  /** Opens the shipped license notices (the network helper's Go modules, else NOTICE) with the
+   * OS default, or shows the file in its folder when nothing opens it. False when neither file is
+   * there. */
+  openThirdPartyNotices: { args: []; result: boolean }
   /** `linkId`: the PendingLink whose browser sign-in it starts with. */
   startDownload: { args: [request: StartDownloadRequest, linkId?: string]; result: string }
   /** Every download, oldest first, each as a snapshot. */
@@ -74,5 +78,12 @@ export interface IpcContract {
   setMergeNetwork: { args: [id: string, enabled: boolean]; result: void }
   setMergeWeight: { args: [id: string, weight: number | 'auto']; result: void }
   repairNetwork: { args: []; result: void }
+  /** Sets up or updates the network helper where that is a separate step (macOS), then starts
+   * combining if it is switched on. Asks for an administrator password. A failed setup is
+   * reported through the merge state; this throws only where there is no setup step. */
+  installMergeHelper: { args: []; result: void }
+  /** Stops the network helper, switches combining off and removes what the setup step installed.
+   * Asks for an administrator password; throws when the removal fails. */
+  removeMergeHelper: { args: []; result: void }
   exportDiagnostics: { args: []; result: string | null }
 }

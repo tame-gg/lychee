@@ -10,6 +10,7 @@ export const IpcChannels = {
   readClipboardText: 'clipboard:read-text',
   revealDownload: 'shell:reveal-download',
   openDownload: 'shell:open-download',
+  openThirdPartyNotices: 'shell:open-third-party-notices',
   startDownload: 'download:start',
   listDownloads: 'download:list',
   listHistory: 'history:list',
@@ -41,6 +42,8 @@ export const IpcChannels = {
   setMergeNetwork: 'merge:set-network',
   setMergeWeight: 'merge:set-weight',
   repairNetwork: 'merge:repair',
+  installMergeHelper: 'merge:install-helper',
+  removeMergeHelper: 'merge:remove-helper',
   exportDiagnostics: 'merge:export-diagnostics',
   mergeStateChanged: 'merge:state-changed'
 } as const

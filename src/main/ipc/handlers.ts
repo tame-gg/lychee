@@ -70,6 +70,42 @@ async function openNetworkSettings(): Promise<void> {
   }
 }
 
+const NETD_NOTICES = 'THIRD-PARTY-NOTICES-netd.md'
+const NETD_BUILD_OS: Partial<Record<NodeJS.Platform, string>> = {
+  darwin: 'mac',
+  win32: 'win',
+  linux: 'linux'
+}
+
+/** The license notices to show, best first: the network helper's (its Go modules, the Go
+ * standard library and net-merge), then Lychee's NOTICE. A development build reads them where
+ * scripts/build-netd.mjs writes them, for the host's own target. */
+function thirdPartyNoticesFiles(): string[] {
+  if (app.isPackaged) {
+    return [
+      join(process.resourcesPath, 'helper', NETD_NOTICES),
+      join(process.resourcesPath, 'NOTICE')
+    ]
+  }
+  const root = app.getAppPath()
+  const os = NETD_BUILD_OS[process.platform]
+  const target = os && `${os}-${process.arch === 'arm64' ? 'arm64' : 'x64'}`
+  return [
+    ...(target ? [join(root, 'build', 'netd', target, NETD_NOTICES)] : []),
+    join(root, 'NOTICE')
+  ]
+}
+
+async function openThirdPartyNotices(): Promise<boolean> {
+  const path = thirdPartyNoticesFiles().find((candidate) => existsSync(candidate))
+  if (!path) return false
+  // openPath answers with an error message, not a rejection, when no app opens the file (common
+  // for .md and extension-less files on Windows and Linux): the folder is shown instead.
+  const error = await shell.openPath(path)
+  if (error) shell.showItemInFolder(path)
+  return true
+}
+
 /** Typed wrapper around ipcMain.handle — the channel name picks its args/result shape out of
  * IpcContract, so a handler here that doesn't match what lycheeApi (preload) actually calls is a
  * compile error instead of a silent runtime mismatch. */
@@ -297,6 +333,8 @@ export function registerIpcHandlers(
 
   handle('openDownload', async (_event, id) => manager.open(id))
 
+  handle('openThirdPartyNotices', () => openThirdPartyNotices())
+
   // The browser's sign-in is attached here, so it never passes through the window.
   handle('startDownload', async (_event, request, linkId) => {
     const browser = linkId === undefined ? undefined : pendingLink(linkId)?.browser
@@ -359,6 +397,8 @@ export function registerIpcHandlers(
   )
   handle('setMergeWeight', (_event, id, weight) => pushOnFailure(merge.setWeight(id, weight)))
   handle('repairNetwork', () => merge.repair())
+  handle('installMergeHelper', () => pushOnFailure(merge.installHelper()))
+  handle('removeMergeHelper', () => pushOnFailure(merge.removeHelper()))
 
   const exportDiagnostics = async (): Promise<string | null> => {
     const target = await diagnosticsTarget(getWindow())

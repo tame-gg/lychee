@@ -62,18 +62,33 @@ const LAUNCH_FAILURES = new Set<MergeStatus>([
   'unavailable'
 ])
 
+/** Failures the controller switches combining off for (see USER_MUST_ACT there), so the switch
+ * reads off and the next start neither launches nor prompts. An exit node does the same. */
+const SWITCHES_OFF = new Set<MergeStatus>([
+  'needs_permission',
+  'needs_admin',
+  'unsupported',
+  'another_tool',
+  'exit_node'
+])
+
+/** Failures the setup step fixes. */
+const NEEDS_SETUP = new Set<MergeStatus>(['not_installed', 'out_of_date'])
+
 type Engine = 'off' | 'on' | 'paused_auto' | 'error'
 
 export interface MockMergeOptions {
   settings: MergeSettings
-  /** What turning merging on comes to; 'on' unless a test or a designer wants another state. */
+  /** What turning merging on comes to; 'on' unless a test or a designer wants another state. Set
+   * up network helper turns not_installed and out_of_date into 'on'; removing the helper makes it
+   * not_installed. */
   outcome?: MergeStatus
   tickMs?: number
   startMs?: number
 }
 
 export function createMockMergeBackend(options: MockMergeOptions): MergeBackend {
-  const outcome =
+  let outcome =
     options.outcome && (options.outcome in OUTCOME_MESSAGES || options.outcome === 'paused_auto')
       ? options.outcome
       : 'on'
@@ -239,14 +254,37 @@ export function createMockMergeBackend(options: MockMergeOptions): MergeBackend 
     message = nextMessage
   }
 
-  /** The helper went away: its history stays, like the controller keeps it. */
-  const stop = (): void => {
+  /** No helper any more. Like the controller, it keeps the history and the adapters, so the chart
+   * keeps its order, but nothing live in them. */
+  const idle = (): void => {
     if (timer) clearInterval(timer)
     timer = null
     running = false
-    adapters = []
+    adapters = adapters.map((adapter) => ({
+      ...adapter,
+      state: 'none',
+      state6: 'none',
+      link_in_bps: 0,
+      link_out_bps: 0,
+      relayed_in_bps: 0,
+      relayed_out_bps: 0,
+      active_flows: 0
+    }))
+  }
+
+  /** The helper went away. */
+  const stop = (): void => {
+    idle()
     setEngine('off', 'stopped', OUTCOME_MESSAGES.stopped!)
     push()
+  }
+
+  /** As long as the OS's administrator prompt would take. */
+  const prompt = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, startMs))
+
+  const cancelStart = (): void => {
+    if (starting) clearTimeout(starting)
+    starting = null
   }
 
   const launch = (): void => {
@@ -255,6 +293,7 @@ export function createMockMergeBackend(options: MockMergeOptions): MergeBackend 
     if (LAUNCH_FAILURES.has(outcome)) {
       status = outcome
       message = OUTCOME_MESSAGES[outcome] ?? null
+      if (SWITCHES_OFF.has(outcome)) settings = { ...settings, enabled: false }
       return push()
     }
     if (!running) {
@@ -277,8 +316,7 @@ export function createMockMergeBackend(options: MockMergeOptions): MergeBackend 
     },
     setMerging: async (on) => {
       settings = { ...settings, enabled: on }
-      if (starting) clearTimeout(starting)
-      starting = null
+      cancelStart()
       if (on) {
         status = 'starting'
         message = null
@@ -313,6 +351,31 @@ export function createMockMergeBackend(options: MockMergeOptions): MergeBackend 
       if (!running) throw new Error('The network helper is not available')
       if (engine !== 'off') throw new Error('Turn combining off before repairing')
       await new Promise((resolve) => setTimeout(resolve, 300))
+    },
+    installHelper: async () => {
+      cancelStart()
+      if (!running) {
+        status = 'starting'
+        message = null
+        push()
+      }
+      await prompt()
+      if (NEEDS_SETUP.has(outcome)) outcome = 'on'
+      if (running) return
+      if (settings.enabled) return launch()
+      status = 'off'
+      message = null
+      push()
+    },
+    removeHelper: async () => {
+      cancelStart()
+      settings = { ...settings, enabled: false }
+      push()
+      await prompt()
+      if (running) idle()
+      outcome = 'not_installed'
+      setEngine('off', 'off', null)
+      push()
     }
   }
 }
