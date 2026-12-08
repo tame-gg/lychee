@@ -4,6 +4,7 @@ package control
 
 import (
 	"errors"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -37,7 +38,13 @@ func TestDarwinListenRefusesBadSUDOUID(t *testing.T) {
 	}
 }
 
-func TestDarwinListenRefusesWithoutRoot(t *testing.T) {
+// An unprivileged start passes the chain check on the stock /private/var/run and is then refused
+// because it cannot create or change /var/run/lychee-netd. The refusal must be a permission error
+// from that step: mkdir fails with EACCES when the directory is missing, and fchown fails with
+// EPERM when root already created it. A refusal from the chain check is a plain error, so this
+// fails if Listen goes back to platform.RootOnly, which refuses the group-writable
+// /private/var/run.
+func TestDarwinListenWithoutRootPassesRunDirCheck(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("this test exercises an unprivileged start")
 	}
@@ -49,6 +56,9 @@ func TestDarwinListenRefusesWithoutRoot(t *testing.T) {
 	}
 	if code != ExitRefused {
 		t.Fatalf("want exit 3, got code %d err %v", code, err)
+	}
+	if !errors.Is(err, fs.ErrPermission) || !strings.Contains(err.Error(), darwinRootDir) {
+		t.Fatalf("want a permission error on %s after the run-dir chain check passed, got %v", darwinRootDir, err)
 	}
 }
 
