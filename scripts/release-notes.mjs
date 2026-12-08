@@ -30,18 +30,27 @@ if (!tag || !/^v\d/.test(tag)) {
 }
 
 const KIND = { new: 'New', faster: 'Faster', improved: 'Improved', fixed: 'Fixed' }
-// Added to the notes of a release whose changelog entry sets `netd: true` (it changes lychee-netd).
+// The network helper, lychee-netd, carries Lychee's version (scripts/build-netd.mjs), and Lychee
+// runs no helper of another version. So every release after the first one that ships the helper
+// replaces it, and on a Mac that takes one administrator password; the notes of each of those
+// releases end with this line. The first release explains the prompts in its own entry.
+const FIRST_HELPER_RELEASE = 'v0.1.3'
 const NETD_RELEASE_NOTE =
-  'On Mac, updating Lychee asks once for an administrator password to update the network helper; the Linux AppImage asks each time; deb and rpm need nothing extra.'
+  'On Mac, combining connections asks once for an administrator password after this update, to set up or update the network helper. The Linux AppImage asks each time Lychee starts the helper; deb and rpm installs need nothing extra once you are in the `lychee` group, which installing them with `sudo` does from your next login.'
 const entry = changelog.find((candidate) => candidate.version === tag)
 if (!entry) {
   console.error(`No ${tag} entry in release/changelog.js — add one, then tag again.`)
   process.exit(1)
 }
+// The changelog lists releases newest first. Without a FIRST_HELPER_RELEASE entry (a test's
+// changelog) no release counts as later.
+const afterFirstHelper =
+  changelog.indexOf(entry) <
+  changelog.findIndex((candidate) => candidate.version === FIRST_HELPER_RELEASE)
 const whatsNew =
   "## What's new\n\n" +
   entry.items.map((item) => `- **${KIND[item.kind]}: ${item.title}.** ${item.text}`).join('\n') +
-  (entry.netd ? `\n\n${NETD_RELEASE_NOTE}` : '')
+  (afterFirstHelper ? `\n\n${NETD_RELEASE_NOTE}` : '')
 if (arg === '--changelog') {
   console.log(whatsNew)
   process.exit(0)

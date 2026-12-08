@@ -78,7 +78,7 @@ It builds the helper for this machine first; `LYCHEE_E2E_SKIP_BUILD=1` reuses on
 
 A release ships nine files: `Lychee` for macOS (Apple silicon and Intel `.dmg`), Windows (one installer for x64 and ARM64) and Linux (`AppImage`, `.deb`, and `.rpm`, x86_64 and ARM64). The download links on [tame.gg/projects/lychee](https://tame.gg/projects/lychee) point at the latest GitHub Release, and the release notes label each file from its name (`release/downloads.js`), so keep the naming in `electron-builder.yml` intact.
 
-First bump the version and add its entry at the top of `release/changelog.js`, in one PR. The entry becomes the release notes, and a tag without one stops before building. A release that changes `lychee-netd` sets `netd: true` on that entry. The notes then include: "On Mac, updating Lychee asks once for an administrator password to update the network helper; the Linux AppImage asks each time; deb and rpm need nothing extra."
+First bump the version and add its entry at the top of `release/changelog.js`, in one PR. The entry becomes the release notes, and a tag without one stops before building. Every release replaces `lychee-netd`, because the helper carries Lychee's version and Lychee runs no helper of another version, so the notes of every release after v0.1.3 end with: "On Mac, combining connections asks once for an administrator password after this update, to set up or update the network helper. The Linux AppImage asks each time Lychee starts the helper; deb and rpm installs need nothing extra once you are in the `lychee` group, which installing them with `sudo` does from your next login."
 
 ```bash
 npm version <version> --no-git-tag-version     # e.g. 0.1.1

@@ -157,46 +157,51 @@ test('the shipped changelog has an entry for the current version @smoke', () => 
   expect(run.status).toBe(0)
   expect(run.stdout).toMatch(/^- \*\*/m)
   expect(run.stdout).not.toContain('each time merging starts')
-  // The Mac asks once at setup and once per helper update, not every time combining starts.
+  // The Mac asks at setup and once after each update, not every time combining starts.
   expect(run.stdout).not.toContain('On Mac and the Linux AppImage, turning it on asks')
 })
 
 const NETD_NOTE =
-  'On Mac, updating Lychee asks once for an administrator password to update the network helper; the Linux AppImage asks each time; deb and rpm need nothing extra.'
+  'On Mac, combining connections asks once for an administrator password after this update, to set up or update the network helper. The Linux AppImage asks each time Lychee starts the helper; deb and rpm installs need nothing extra once you are in the `lychee` group, which installing them with `sudo` does from your next login.'
 
-test('a release that changes lychee-netd says when an administrator password is asked', () => {
+// The helper carries Lychee's version, so every release after the first one with the helper
+// replaces it, and a Mac asks for an administrator password once to do that.
+test('every release after v0.1.3 says when an administrator password is asked', () => {
   const root = test.info().outputPath('release-netd')
   try {
     const script = prepareRelease(root, builds('1.2.0'))
+    const entry = (version: string): object => ({
+      version,
+      items: [{ kind: 'fixed', title: 'Fixes', text: `What changed in ${version}.` }]
+    })
     writeFileSync(
       join(root, 'release/changelog.js'),
-      `module.exports.LycheeChangelog = ${JSON.stringify([
-        {
-          version: 'v1.2.0',
-          netd: true,
-          items: [
-            {
-              kind: 'improved',
-              title: 'Network helper',
-              text: 'The network helper was updated.'
-            }
-          ]
-        }
-      ])}\n`
+      `module.exports.LycheeChangelog = ${JSON.stringify(
+        ['v1.2.0', 'v1.2.0-rc.1', 'v0.1.3', 'v0.1.2'].map(entry)
+      )}\n`
     )
-    const notes = spawnSync(process.execPath, [script, 'v1.2.0', '--changelog'], {
-      encoding: 'utf8'
-    })
-    expect(notes.status, notes.stderr).toBe(0)
-    expect(notes.stdout).toContain(NETD_NOTE)
-    expect(notes.stdout).toContain('Network helper')
+    const notes = (version: string): string => {
+      const run = spawnSync(process.execPath, [script, version, '--changelog'], {
+        encoding: 'utf8'
+      })
+      expect(run.status, run.stderr).toBe(0)
+      return run.stdout
+    }
+    for (const version of ['v1.2.0', 'v1.2.0-rc.1']) {
+      expect(notes(version)).toBe(
+        `## What's new\n\n- **Fixed: Fixes.** What changed in ${version}.\n\n${NETD_NOTE}\n`
+      )
+    }
+    for (const version of ['v0.1.3', 'v0.1.2']) {
+      expect(notes(version)).not.toContain(NETD_NOTE)
+    }
   } finally {
     // Like the prepared releases above: the copied scripts must not stay where eslint finds them.
     rmSync(root, { recursive: true, force: true })
   }
 })
 
-test('v0.1.3, the first release with the network helper, carries the helper note', () => {
+test('v0.1.3, the first release with the network helper, explains its prompts once', () => {
   const run = spawnSync(
     process.execPath,
     [resolve(__dirname, '../scripts/release-notes.mjs'), 'v0.1.3', '--changelog'],
@@ -204,7 +209,9 @@ test('v0.1.3, the first release with the network helper, carries the helper note
   )
   expect(run.status).toBe(0)
   expect(run.stdout).toContain('Combine connections')
-  expect(run.stdout).toContain(NETD_NOTE)
+  expect(run.stdout).toContain('and so does updating it after each Lychee update')
+  // No Mac has a helper to update yet, so the note for later releases would only repeat the entry.
+  expect(run.stdout).not.toContain(NETD_NOTE)
 })
 
 test('the v0.1.0 changelog entry keeps its release notes', () => {

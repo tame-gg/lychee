@@ -455,9 +455,10 @@ export function NetworkScreen(): React.JSX.Element {
             )}
             <p>
               It stays off until you switch Combine connections on. Combining is for Mac and Linux
-              only. On Mac, the first time asks for an administrator password, and again after an
-              update changes the network helper. The Linux AppImage asks each time; Linux deb and
-              rpm installs need nothing extra. You can say no. Combining stays off, and Lychee’s
+              only. On Mac, setting up the network helper the first time asks for an administrator
+              password, and so does updating it after each Lychee update. The Linux AppImage asks
+              each time Lychee starts the helper; Linux deb and rpm installs need nothing extra once
+              you are in the lychee group. You can say no. Combining stays off, and Lychee’s
               downloads are unchanged.
             </p>
             <p>
