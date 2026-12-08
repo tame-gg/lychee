@@ -367,15 +367,15 @@ export function createMockMergeBackend(options: MockMergeOptions): MergeBackend 
       message = null
       push()
     },
+    // Like the controller: combining goes off and the helper stops, then the removal prompts.
     removeHelper: async () => {
       cancelStart()
       settings = { ...settings, enabled: false }
-      push()
-      await prompt()
       if (running) idle()
-      outcome = 'not_installed'
       setEngine('off', 'off', null)
       push()
+      await prompt()
+      outcome = 'not_installed'
     }
   }
 }
