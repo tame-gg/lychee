@@ -128,12 +128,14 @@ func TestSetIPv6(t *testing.T) {
 			t.Fatalf("want mode %q, got %v", mode, r)
 		}
 	}
-	h.eng.mu.Lock()
-	h.eng.v6allowed = true
-	h.eng.mu.Unlock()
+	setV6Allowed(h.eng, true)
 	c.send(map[string]any{"id": 3, "cmd": "set_ipv6", "args": map[string]any{"mode": "on"}})
-	if responseResult(c, 3)["effective"] != "balanced" {
+	st, resp := stateThenResponse(c, 3)
+	if r, _ := resp["result"].(map[string]any); r["effective"] != "balanced" {
 		t.Fatal("effective should follow V6Allowed")
+	}
+	if v6, _ := st["ipv6"].(map[string]any); v6["effective"] != "balanced" {
+		t.Fatalf("the state event should carry the new IPv6 balance, got %v", st["ipv6"])
 	}
 	c.send(map[string]any{"id": 4, "cmd": "set_ipv6", "args": map[string]any{"mode": "bogus"}})
 	if errCode(responseByID(c, 4)) != "bad_request" {
@@ -160,8 +162,22 @@ func TestExcludeInclude(t *testing.T) {
 	if responseResult(c, 4)["excluded"] != true {
 		t.Fatal("exclude should be idempotent")
 	}
-	c.send(map[string]any{"id": 5, "cmd": "subscribe"})
-	drainResponses(c, 5)
+	// The fake engine's state does not depend on exclusions, so change what
+	// V6Allowed reports to give each request a state change to announce.
+	setV6Allowed(h.eng, true)
+	c.send(map[string]any{"id": 5, "cmd": "include", "args": map[string]any{"adapter": "Wi-Fi"}})
+	_, resp := stateThenResponse(c, 5)
+	if r, _ := resp["result"].(map[string]any); r["excluded"] != false {
+		t.Fatalf("include should clear the flag, got %v", resp)
+	}
+	setV6Allowed(h.eng, false)
+	c.send(map[string]any{"id": 6, "cmd": "exclude", "args": map[string]any{"adapter": "Wi-Fi"}})
+	_, resp = stateThenResponse(c, 6)
+	if r, _ := resp["result"].(map[string]any); r["excluded"] != true {
+		t.Fatalf("exclude should set the flag again, got %v", resp)
+	}
+	c.send(map[string]any{"id": 7, "cmd": "subscribe"})
+	drainResponses(c, 7)
 	st := nextStats(c)
 	ads := st["adapters"].([]any)
 	a0 := ads[0].(map[string]any)
@@ -295,6 +311,35 @@ func TestAutopauseStates(t *testing.T) {
 	if srv.autopauseStatus() != "waiting" || srv.deriveState() != "paused_auto" {
 		t.Fatalf("want waiting/paused_auto, got %q/%q", srv.autopauseStatus(), srv.deriveState())
 	}
+
+	// Over the channel, from paused_auto: disabling leaves merging off and
+	// enabling makes it wait again (section 7.8). Each state event comes
+	// before the response to the set_autopause that caused it.
+	h2 := startHarness(t, func(c *Config, e *fakeEngine) { e.present("Wi-Fi", "Ethernet") })
+	h2.srv.ap = autoPauser{enabled: true, waiting: true}
+	c := h2.dial()
+	c.hello()
+	c.send(map[string]any{"id": 2, "cmd": "status"})
+	if st := responseResult(c, 2)["state"]; st != "paused_auto" {
+		t.Fatalf("want paused_auto before set_autopause, got %v", st)
+	}
+	for _, step := range []struct {
+		enabled       bool
+		state, status string
+	}{
+		{false, "off", "disabled"},
+		{true, "paused_auto", "waiting"},
+	} {
+		c.send(map[string]any{"id": 3, "cmd": "set_autopause", "args": map[string]any{"enabled": step.enabled}})
+		st, resp := stateThenResponse(c, 3)
+		ap, _ := st["autopause"].(map[string]any)
+		if st["state"] != step.state || ap["status"] != step.status || ap["enabled"] != step.enabled {
+			t.Fatalf("enabled=%v: want state %s and autopause %s in the event, got %v %v", step.enabled, step.state, step.status, st["state"], ap)
+		}
+		if r, _ := resp["result"].(map[string]any); r["status"] != step.status || r["enabled"] != step.enabled {
+			t.Fatalf("enabled=%v: want status %s in the response, got %v", step.enabled, step.status, resp)
+		}
+	}
 }
 
 func TestAutopauseNeverStartsWithoutOn(t *testing.T) {
@@ -321,6 +366,29 @@ func errFake(s string) error    { return fakeErr(s) }
 
 func name70(i int) string {
 	return "adapter-" + string(rune('a'+i/26)) + string(rune('a'+i%26))
+}
+
+// stateThenResponse reads the next two frames and requires the state event a
+// request caused, then that request's response (section 4.4 rule 2). It
+// returns the event's data and the response.
+func stateThenResponse(c *client, id int64) (map[string]any, map[string]any) {
+	c.t.Helper()
+	ev := c.mustFrame()
+	if ev["event"] != "state" {
+		c.t.Fatalf("want a state event before response %d, got %v", id, ev)
+	}
+	resp := c.mustFrame()
+	if _, isEvent := resp["event"]; isEvent || num(resp["id"]) != id {
+		c.t.Fatalf("want response %d right after the state event, got %v", id, resp)
+	}
+	data, _ := ev["data"].(map[string]any)
+	return data, resp
+}
+
+func setV6Allowed(e *fakeEngine, allowed bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.v6allowed = allowed
 }
 
 func nextStats(c *client) map[string]any {

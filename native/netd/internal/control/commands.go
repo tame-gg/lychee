@@ -258,8 +258,8 @@ func (s *Server) cmdSetIPv6(req *request) {
 	if s.eng.V6Allowed() {
 		eff = "balanced"
 	}
-	s.respondOK(req.id, map[string]any{"mode": mode, "effective": eff})
 	s.emitState()
+	s.respondOK(req.id, map[string]any{"mode": mode, "effective": eff})
 }
 
 func (s *Server) cmdSetAutopause(req *request) {
@@ -286,8 +286,8 @@ func (s *Server) cmdSetAutopause(req *request) {
 		return
 	}
 	s.ap.setEnabled(enabled, s.eng.IsOn())
-	s.respondOK(req.id, map[string]any{"enabled": enabled, "status": s.autopauseStatus()})
 	s.emitState()
+	s.respondOK(req.id, map[string]any{"enabled": enabled, "status": s.autopauseStatus()})
 }
 
 func (s *Server) cmdExcludeInclude(req *request, exclude bool) {
@@ -304,8 +304,8 @@ func (s *Server) cmdExcludeInclude(req *request, exclude bool) {
 		s.respondErr(req.id, &apiError{code: errInternal, message: err.Error()})
 		return
 	}
-	s.respondOK(req.id, map[string]any{"adapter": name, "excluded": exclude})
 	s.emitState()
+	s.respondOK(req.id, map[string]any{"adapter": name, "excluded": exclude})
 }
 
 func (s *Server) cmdSetWeight(req *request) {
