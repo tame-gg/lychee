@@ -51,6 +51,12 @@ for (const t of selected) {
   mkdirSync(outDir, { recursive: true })
   const binary = t.goos === 'windows' ? 'lychee-netd.exe' : 'lychee-netd'
   const outPath = join(outDir, binary)
+  // The Windows helper is a GUI-subsystem program, so Windows never gives it a console window.
+  // A console build started by the scheduled task with the user's interactive token opens one,
+  // and closing that window kills the helper and stops merging. Its stdout and stderr still work
+  // through pipes and redirection, which is how Lychee reads `lychee-netd version`.
+  const ldflags = ['-s', '-w', `-X main.version=${version}`]
+  if (t.goos === 'windows') ldflags.push('-H', 'windowsgui')
   console.log(`building ${t.goos}/${t.goarch} -> build/netd/${t.dir}/${binary}`)
   execFileSync(
     'go',
@@ -59,7 +65,7 @@ for (const t of selected) {
       '-trimpath',
       '-buildvcs=false',
       '-ldflags',
-      `-s -w -X main.version=${version}`,
+      ldflags.join(' '),
       '-o',
       outPath,
       './cmd/lychee-netd'
