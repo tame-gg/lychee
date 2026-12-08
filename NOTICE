@@ -4,15 +4,18 @@ Lychee bundles the third-party components below. Their full license texts are in
 build/licenses/ in the source tree and in the licenses/ folder of the installed app's
 resources.
 
-net-merge by Rohit Mahto (MIT): the network-merging helper, bundled as a separate program.
+net-merge by Rohit Mahto (MIT): its engine is ported into Lychee as lychee-netd (native/netd).
 https://github.com/rohit267/net-merge
 Copyright (c) 2026 Rohit Mahto
-License text: build/licenses/net-merge-LICENSE.txt
-lychee-netd (native/netd) is derived from net-merge; the verbatim license text is also
-kept at native/netd/LICENSE-net-merge.
+License text: build/licenses/net-merge-LICENSE.txt (also kept at native/netd/LICENSE-net-merge)
+
+lychee-netd also links Go modules under the MIT, Apache-2.0 and BSD-3-Clause licenses, and
+the Go standard library (BSD-3-Clause). Their full license texts, with any NOTICE files they
+ship, are in helper/THIRD-PARTY-NOTICES-netd.md in the installed app's resources, generated at
+build time by scripts/netd-notices.mjs.
 
 Wintun by WireGuard LLC (Prebuilt Binaries License): the wintun.dll virtual network
-adapter driver that net-merge uses on Windows. Used unmodified, only through the API in
+adapter driver that lychee-netd uses on Windows. Used unmodified, only through the API in
 wintun.h, and distributed alongside software that uses it that way.
 https://www.wintun.net/
 Copyright (C) 2018-2021 WireGuard LLC. All Rights Reserved.
