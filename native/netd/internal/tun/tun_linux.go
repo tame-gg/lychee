@@ -10,6 +10,10 @@ import (
 
 const openHint = "needs root or CAP_NET_ADMIN, and /dev/net/tun"
 
+func init() {
+	staleHook = clearPolicy
+}
+
 func configure(name string, _ int) (int, []string, error) {
 	link, err := netlink.LinkByName(name)
 	if err != nil {
@@ -22,13 +26,20 @@ func configure(name string, _ int) (int, []string, error) {
 	if err := netlink.LinkSetUp(link); err != nil {
 		return idx, nil, fmt.Errorf("bring up: %w", err)
 	}
+
+	// The source rules go in before the capture routes, so a connection that
+	// is already open on an adapter's address never sends a packet into the
+	// TUN, where gVisor would reset it.
+	var notes []string
+	if err := startPolicySync(); err != nil {
+		notes = append(notes, fmt.Sprintf("warning: incoming connections may fail while merging: %v", err))
+	}
 	for _, dst := range routes4 {
 		if err := netlink.RouteReplace(tunRoute(idx, dst)); err != nil {
-			return idx, nil, fmt.Errorf("route %s: %w", dst, err)
+			return idx, notes, fmt.Errorf("route %s: %w", dst, err)
 		}
 	}
 
-	var notes []string
 	if err := netlink.AddrReplace(link, &netlink.Addr{IPNet: hostCIDR(tunIP6 + "/64"), Flags: unix.IFA_F_NODAD}); err != nil {
 		notes = append(notes, fmt.Sprintf("warning: IPv6 not captured: %v", err))
 	} else {
@@ -41,10 +52,13 @@ func configure(name string, _ int) (int, []string, error) {
 	return idx, notes, nil
 }
 
+// delRoutes removes the capture routes first and the source rules last, the
+// reverse of configure, for the same reason.
 func delRoutes(idx int) {
 	for _, dst := range append(append([]string{}, routes4...), routes6...) {
 		netlink.RouteDel(tunRoute(idx, dst))
 	}
+	clearPolicy()
 }
 
 func tunRoute(idx int, dst string) *netlink.Route {
