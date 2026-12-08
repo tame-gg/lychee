@@ -19,14 +19,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Each Mac architecture builds on a runner of its own, an Intel one for x64, so the two run
+        # side by side and each does half the work the single Mac job did. The Mac targets are named
+        # because electron-builder.yml gives both of them both architectures, and an arch flag alone
+        # does not narrow a target that lists its own: `--mac --arm64` still builds x64 too.
         include:
-          - os: macos-latest
-            target: --mac
+          - os: macos-15
+            target: --mac dmg zip --arm64
+            arch: arm64
+          - os: macos-15-intel
+            target: --mac dmg zip --x64
+            arch: x64
           - os: windows-latest
             target: --win
           - os: ubuntu-latest
             target: --linux
     runs-on: ${{ matrix.os }}
+    # A stuck build fails within the hour instead of holding up the release for GitHub's default of
+    # six.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -91,6 +102,10 @@ jobs:
       # Fails the job on a broken signature, ad-hoc or not. electron-builder also builds unsigned,
       # quietly, when it finds no identity; with the certificate secrets set the app has to be
       # Developer ID signed, as an ad-hoc or unsigned one could never install an update over it.
+      # The network helper is checked on its own: it sits in Contents/Resources, where the app's
+      # --deep check only compares its bytes, so it must carry a valid signature of its own (Developer
+      # ID with hardened runtime once the secrets are set, as notarization requires) and be built for
+      # the app's architecture.
       # spctl is only informational: Gatekeeper rejects an ad-hoc app, and a signed one that isn't
       # notarized.
       - name: Verify the macOS code signature
@@ -98,20 +113,44 @@ jobs:
         shell: bash
         env:
           MAC_CERTIFICATE_P12_BASE64: ${{ secrets.MAC_CERTIFICATE_P12_BASE64 }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          for app in dist/mac/Lychee.app dist/mac-arm64/Lychee.app; do
-            codesign --verify --deep --strict --verbose=2 "$app"
-            # -dvv: plain -dv leaves the Authority lines out.
-            codesign -dvv "$app" 2>&1 | grep -E "^(Signature|Authority|TeamIdentifier|Runtime)"
-            if [ -n "$MAC_CERTIFICATE_P12_BASE64" ]; then
-              codesign -dvv "$app" 2>&1 | grep "^Authority=Developer ID Application" > /dev/null
+          case $ARCH in
+            arm64) app=dist/mac-arm64/Lychee.app want=arm64 ;;
+            x64) app=dist/mac/Lychee.app want=x86_64 ;;
+            *) echo "::error::no Mac architecture for this build"; exit 1 ;;
+          esac
+          helper=$app/Contents/Resources/helper/lychee-netd
+          codesign --verify --deep --strict --verbose=2 "$app"
+          # -dvv: plain -dv leaves the Authority lines out.
+          codesign -dvv "$app" 2>&1 | grep -E "^(Signature|Authority|TeamIdentifier|Runtime)"
+          codesign --verify --strict -vv "$helper"
+          codesign -dvv "$helper" 2>&1 | grep -E "^(Signature|Authority|TeamIdentifier|CodeDirectory)"
+          app_archs=$(lipo -archs "$app/Contents/MacOS/Lychee")
+          helper_archs=$(lipo -archs "$helper")
+          echo "app $app_archs, helper $helper_archs"
+          if [ "$app_archs" != "$want" ] || [ "$helper_archs" != "$want" ]; then
+            echo "::error::$app should be $want only: the app is $app_archs, its helper $helper_archs"
+            exit 1
+          fi
+          if [ -n "$MAC_CERTIFICATE_P12_BASE64" ]; then
+            codesign -dvv "$app" 2>&1 | grep "^Authority=Developer ID Application" > /dev/null
+            if ! codesign -dvv "$helper" 2>&1 | grep "^Authority=Developer ID Application" > /dev/null; then
+              echo "::error::$helper is not signed with the Developer ID certificate"
+              exit 1
             fi
-            spctl -a -vv "$app" || true
-          done
+            if ! codesign -dvv "$helper" 2>&1 | grep -E "^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime" > /dev/null; then
+              echo "::error::$helper is signed without the hardened runtime"
+              exit 1
+            fi
+          fi
+          spctl -a -vv "$app" || true
 
+      # latest-mac.yml stays out of the Mac builds' artifacts: each one lists only its own
+      # architecture's files, and the mac-update-info job joins the two.
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ runner.os }}
+          name: dist-${{ matrix.os }}
           path: |
             dist/*.dmg
             dist/*.zip
@@ -121,11 +160,68 @@ jobs:
             dist/*.rpm
             dist/latest*.yml
             dist/*.blockmap
+            !dist/latest-mac.yml
+          if-no-files-found: error
+
+      - name: Upload this Mac build's update info
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: latest-mac-${{ matrix.arch }}
+          path: dist/latest-mac.yml
+          if-no-files-found: error
+
+  # The app's updater reads a single latest-mac.yml for both Macs, and finds no update for an Intel
+  # Mac in a file that lists only arm64 builds. This joins the two Mac builds' files as one build of
+  # both architectures writes it: the zips first, x64 before arm64, and the top-level path and
+  # sha512 (read only by very old updaters) from the x64 zip. It runs on dry runs too.
+  mac-update-info:
+    name: Merge the macOS update info
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: latest-mac-*
+          path: parts
+
+      # yq (mikefarah's) comes with GitHub's Ubuntu runners.
+      - name: Merge latest-mac.yml
+        run: |
+          x64=parts/latest-mac-x64/latest-mac.yml
+          arm64=parts/latest-mac-arm64/latest-mac.yml
+          for part in "$x64" "$arm64"; do
+            if [ ! -f "$part" ]; then
+              echo "::error::$part is missing"
+              exit 1
+            fi
+          done
+          if [ "$(yq .version "$x64")" != "$(yq .version "$arm64")" ]; then
+            echo "::error::the two Mac builds are of different versions"
+            exit 1
+          fi
+          yq eval-all '
+            (select(fileIndex == 1) | .files) as $arm64
+            | select(fileIndex == 0)
+            | .files = ([.files[], $arm64[]] | sort_by(.url | test("\.zip$") | not))
+          ' "$x64" "$arm64" > latest-mac.yml
+          cat latest-mac.yml
+          for arch in x64 arm64; do
+            if [ "$(yq "[.files[] | select(.url | test(\"-$arch-mac\\.zip\$\"))] | length" latest-mac.yml)" != 1 ]; then
+              echo "::error::latest-mac.yml should list one $arch zip"
+              exit 1
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: latest-mac
+          path: latest-mac.yml
           if-no-files-found: error
 
   release:
     if: github.event_name == 'push'
-    needs: build
+    needs: [build, mac-update-info]
     runs-on: ubuntu-latest
     # Only this job writes: it creates the draft release.
     permissions:
@@ -135,8 +231,14 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          pattern: dist-*
           path: dist
           merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: latest-mac
+          path: dist
 
       - name: Create a draft release
         env:
