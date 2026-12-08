@@ -924,7 +924,7 @@ test('existing names the control paths a helper from an earlier session would se
     await new NativeLauncher(environment({ env: { XDG_RUNTIME_DIR: 'relative' } })).existing()
   ).toEqual([{ path: LINUX_ROOT_CONTROL }])
   expect(await connectOnlyLauncher('/tmp/netd.sock').existing?.()).toEqual([
-    { path: '/tmp/netd.sock' }
+    { path: '/tmp/netd.sock', watch: expect.any(Function) }
   ])
 })
 
