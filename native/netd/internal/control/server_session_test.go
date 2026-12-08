@@ -19,10 +19,7 @@ func TestHelloRequired(t *testing.T) {
 func TestHelloTimeout(t *testing.T) {
 	h := startHarness(t, nil)
 	c := h.dial()
-	base := h.clk.waiters()
-	for h.clk.waiters() <= base {
-		time.Sleep(time.Millisecond)
-	}
+	h.clk.waitForTimer(t, HelloTimeout)
 	h.clk.Advance(HelloTimeout)
 	if errCode(c.mustFrame()) != "hello_required" {
 		t.Fatal("want hello_required after 5s")
@@ -153,7 +150,7 @@ func TestGraceExitsHelper(t *testing.T) {
 	c := h.dial()
 	c.hello()
 	c.conn.Close()
-	h.settle()
+	h.clk.waitForTimer(t, GracePeriod)
 	h.clk.Advance(GracePeriod)
 	h.waitExit()
 	if h.eng.offCalls == 0 {
@@ -170,7 +167,7 @@ func TestGracePreservesState(t *testing.T) {
 	c.send(map[string]any{"id": 3, "cmd": "exclude", "args": map[string]any{"adapter": "Wi-Fi"}})
 	drainResponses(c, 3)
 	c.conn.Close()
-	h.settle()
+	h.clk.waitForTimer(t, GracePeriod)
 	h.clk.Advance(9 * time.Second)
 	h.settle()
 	c2 := h.dial()
@@ -194,13 +191,14 @@ func TestGraceRestartsAfterFailedHello(t *testing.T) {
 	c := h.dial()
 	c.hello()
 	c.conn.Close()
-	h.settle()
+	h.clk.waitForTimer(t, GracePeriod)
 	h.clk.Advance(8 * time.Second)
 	h.settle()
 	bad := h.dial()
 	bad.send(map[string]any{"id": 1, "cmd": "status"})
 	bad.expectEOF()
-	h.settle()
+	// The first grace timer is now 2 s from firing; this is the restarted one.
+	h.clk.waitForTimer(t, GracePeriod)
 	h.clk.Advance(8 * time.Second)
 	h.settle()
 	select {
@@ -214,7 +212,7 @@ func TestGraceRestartsAfterFailedHello(t *testing.T) {
 
 func TestStartupTimeout(t *testing.T) {
 	h := startHarness(t, nil)
-	h.settle()
+	h.clk.waitForTimer(t, StartupTimeout)
 	h.clk.Advance(StartupTimeout)
 	h.waitExit()
 }

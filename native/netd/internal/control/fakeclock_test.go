@@ -2,6 +2,7 @@ package control
 
 import (
 	"sync"
+	"testing"
 	"time"
 )
 
@@ -56,17 +57,29 @@ func (c *fakeClock) Advance(d time.Duration) {
 	}
 }
 
-func (c *fakeClock) waiters() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.timers)
-}
-
-func (c *fakeClock) blockUntil(n int) {
-	for {
-		if c.waiters() >= n {
-			return
+// waitForTimer blocks until a timer due d after the current fake time is
+// pending. Server goroutines register their timers in no fixed order, so a
+// test that advances the clock first can fire nothing. Matching the duration
+// rather than counting timers picks out the one the test means. It fails the
+// test after 3 s of real time instead of hanging.
+func (c *fakeClock) waitForTimer(t testing.TB, d time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !c.hasTimer(d) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no timer due in %v was registered within 3s", d)
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+func (c *fakeClock) hasTimer(d time.Duration) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, t := range c.timers {
+		if t.deadline.Sub(c.now) == d {
+			return true
+		}
+	}
+	return false
 }
