@@ -10,8 +10,8 @@ import {
   AlertDialogTitle
 } from './ui/alert-dialog'
 
-/** Linux before 5.7 can't pin a connection to one network, so everything leaves through the
- * default route — only worth saying once there's a second network that won't get used. */
+/** When connections can't be pinned to one network each, the system's routing decides where
+ * they go, so the other networks may sit unused. Only worth saying once there's a second network. */
 export function NetworkBindingDialog(): React.JSX.Element {
   const networkCount = useAppStore((store) => store.interfaces.length)
   const [supported, setSupported] = useState(true)
@@ -30,12 +30,13 @@ export function NetworkBindingDialog(): React.JSX.Element {
     >
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>Only your default network can be used</AlertDialogTitle>
+          <AlertDialogTitle>Lychee may only use your default network</AlertDialogTitle>
           <AlertDialogDescription>
-            This system doesn&apos;t let apps send a connection through a specific network, which
-            needs Linux kernel 5.7 or newer. Every connection will go through your default network,
-            so the others will show no ping and won&apos;t add speed. Updating your system fixes
-            this.
+            Lychee couldn&apos;t tie its connections to individual networks on this system, so your
+            system decides which network each one uses. The other networks may show no ping and may
+            not add speed.
+            {window.lychee.platform === 'linux' &&
+              ' Tying a connection to a network needs Linux kernel 5.7 or newer, so updating your system fixes this.'}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
