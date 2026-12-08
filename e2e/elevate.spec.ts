@@ -774,6 +774,10 @@ test.describe('the macOS launcher', () => {
   })
 
   test('install runs the setup script behind one prompt and requires the rule afterwards', async () => {
+    test.skip(
+      process.platform === 'win32',
+      'the rule names this account; Windows names may hold spaces'
+    )
     const { launcher, calls } = mac({})
     expect(await launcher.install?.()).toEqual({ kind: 'installed' })
     expect(calls.admin).toEqual([macSetupShellScript({ user: userInfo().username, bundled })])
