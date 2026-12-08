@@ -33,6 +33,14 @@ func Listen(path string) (*Transport, int, error) {
 	if path != want {
 		return nil, ExitRefused, fmt.Errorf("pipe name must be %s", want)
 	}
+	return listenPipe(path, sid)
+}
+
+// listenPipe creates the first instance of the pipe at path, owned by sid and
+// open only to sid and SYSTEM. Listen calls it once the token and the name
+// have passed their checks. Tests call it directly with a private name, so
+// they need neither elevation nor the user's real pipe name.
+func listenPipe(path string, sid *windows.SID) (*Transport, int, error) {
 	sddl := fmt.Sprintf("O:%sD:P(A;;GRGW;;;%s)(A;;GA;;;SY)", sid.String(), sid.String())
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
@@ -96,13 +104,19 @@ func createPipeInstance(path string, sa *windows.SecurityAttributes, first bool)
 		openMode |= windows.FILE_FLAG_FIRST_PIPE_INSTANCE
 	}
 	pipeMode := uint32(windows.PIPE_TYPE_BYTE | windows.PIPE_READMODE_BYTE | windows.PIPE_WAIT | windows.PIPE_REJECT_REMOTE_CLIENTS)
-	h, err := windows.CreateNamedPipe(name, openMode, pipeMode, 4, 65536, 65536, 0, sa)
+	h, err := windows.CreateNamedPipe(name, openMode, pipeMode, PendingConns, 65536, 65536, 0, sa)
 	if err != nil {
 		return windows.InvalidHandle, err
 	}
 	return h, nil
 }
 
+// pipeListener accepts clients on a named pipe. l.next is the instance that
+// waits for the next client, or InvalidHandle when the last Accept could not
+// create one. Only Close closes l.next; Accept never closes an instance,
+// because the first one carries FILE_FLAG_FIRST_PIPE_INSTANCE and closing it
+// could free the name for someone else. An instance Accept returns belongs
+// to its pipeConn.
 type pipeListener struct {
 	mu     sync.Mutex
 	path   string
@@ -111,33 +125,83 @@ type pipeListener struct {
 	closed bool
 }
 
+// errClientGone means a client opened the pending instance and closed it
+// again before ConnectNamedPipe completed. The instance is still ours and
+// only needs DisconnectNamedPipe before it can wait for the next client.
+var errClientGone = errors.New("pipe client closed before it was accepted")
+
+// pipeRetryDelay is how long Accept waits before trying again to create an
+// instance when every instance the cap allows is connected.
+const pipeRetryDelay = 100 * time.Millisecond
+
+// Accept waits for a client on l.next and returns that instance as a
+// connection. Before it returns, it takes the instance out of l.next and
+// creates the next one, so a connected instance is never handed out twice.
+// A client that closes before it is accepted only resets the instance.
+// Accept returns net.ErrClosed once Close has run. Any other error is
+// returned after the instance is reset; the instance stays in l.next and
+// the next call waits on it again.
 func (l *pipeListener) Accept() (net.Conn, error) {
-	l.mu.Lock()
-	if l.closed {
-		l.mu.Unlock()
-		return nil, errors.New("listener closed")
-	}
-	h := l.next
-	l.mu.Unlock()
+	for {
+		h, err := l.pending()
+		if errors.Is(err, windows.ERROR_PIPE_BUSY) {
+			time.Sleep(pipeRetryDelay)
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
 
-	if err := connectPipe(h); err != nil {
-		windows.CloseHandle(h)
-		return nil, err
-	}
+		// Close may close h while connectPipe runs. The wait then ends with
+		// an error, and Accept sees closed before it touches h again.
+		err = connectPipe(h)
 
-	l.mu.Lock()
-	if l.closed {
+		l.mu.Lock()
+		if l.closed {
+			l.mu.Unlock()
+			return nil, net.ErrClosed
+		}
+		if err != nil {
+			// Reset h so it can wait for the next client. An instance that
+			// is already disconnected needs no reset. If the reset fails,
+			// return rather than retry at once, so a stuck instance cannot
+			// spin this loop.
+			reset := windows.DisconnectNamedPipe(h)
+			l.mu.Unlock()
+			if reset != nil && !errors.Is(reset, windows.ERROR_PIPE_NOT_CONNECTED) {
+				return nil, fmt.Errorf("reset pipe instance after %v: %w", err, reset)
+			}
+			if errors.Is(err, errClientGone) {
+				continue
+			}
+			return nil, err
+		}
+		l.next = windows.InvalidHandle
+		if nh, err := createPipeInstance(l.path, l.sa, false); err == nil {
+			l.next = nh
+		}
 		l.mu.Unlock()
-		windows.DisconnectNamedPipe(h)
-		windows.CloseHandle(h)
-		return nil, errors.New("listener closed")
+		return newPipeConn(h), nil
 	}
-	nh, err := createPipeInstance(l.path, l.sa, false)
-	if err == nil {
-		l.next = nh
+}
+
+// pending returns the instance that waits for the next client, creating it
+// first if the last Accept could not. At the instance cap the error is
+// ERROR_PIPE_BUSY.
+func (l *pipeListener) pending() (windows.Handle, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return windows.InvalidHandle, net.ErrClosed
 	}
-	l.mu.Unlock()
-	return newPipeConn(h), nil
+	if l.next == windows.InvalidHandle {
+		h, err := createPipeInstance(l.path, l.sa, false)
+		if err != nil {
+			return windows.InvalidHandle, err
+		}
+		l.next = h
+	}
+	return l.next, nil
 }
 
 func (l *pipeListener) Close() error {
@@ -147,9 +211,10 @@ func (l *pipeListener) Close() error {
 		return nil
 	}
 	l.closed = true
-	if l.next != windows.InvalidHandle && l.next != 0 {
+	if l.next != windows.InvalidHandle {
 		windows.CancelIoEx(l.next, nil)
 		windows.CloseHandle(l.next)
+		l.next = windows.InvalidHandle
 	}
 	return nil
 }
@@ -161,6 +226,8 @@ type pipeAddr string
 func (a pipeAddr) Network() string { return "pipe" }
 func (a pipeAddr) String() string  { return string(a) }
 
+// connectPipe waits until a client is connected to the instance h. It
+// returns errClientGone when a client opened h and closed it again first.
 func connectPipe(h windows.Handle) error {
 	ev, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
@@ -169,17 +236,23 @@ func connectPipe(h windows.Handle) error {
 	defer windows.CloseHandle(ev)
 	ov := &windows.Overlapped{HEvent: ev}
 	err = windows.ConnectNamedPipe(h, ov)
-	if err == nil || errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
+	switch {
+	case err == nil || errors.Is(err, windows.ERROR_PIPE_CONNECTED):
 		return nil
-	}
-	if !errors.Is(err, windows.ERROR_IO_PENDING) {
+	case errors.Is(err, windows.ERROR_NO_DATA):
+		return errClientGone
+	case !errors.Is(err, windows.ERROR_IO_PENDING):
 		return err
 	}
 	if _, err := windows.WaitForSingleObject(ev, windows.INFINITE); err != nil {
 		return err
 	}
 	var transferred uint32
-	return windows.GetOverlappedResult(h, ov, &transferred, false)
+	err = windows.GetOverlappedResult(h, ov, &transferred, false)
+	if errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_NO_DATA) {
+		return errClientGone
+	}
+	return err
 }
 
 type pipeConn struct {
