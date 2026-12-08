@@ -758,10 +758,13 @@ export const WINDOWS_REMOVE_ALL_ARGUMENTS = [
 // entries of the folder and of everything in it, and how the task last ran. One line per fact,
 // tab-separated (file names cannot hold a tab):
 //   folder  missing
+//   folder  denied      (this user cannot list it or read an access list in it)
 //   entry   <name or .>  <owner SID>
 //   ace     <name or .>  <SID>  <Allow|Deny>  <rights>
 //   task    <state>  <LastTaskResult>  <LastRunTime in Unix ms, 0 if never>
 //   task    missing
+// Anything it cannot read, other than a task that does not exist, fails the script: launch then
+// reports that the install could not be checked, rather than asking to install it again.
 export function windowsInspectScript(layout: WindowsHelperLayout): string {
   return [
     PIN_MODULES,
@@ -770,15 +773,27 @@ export function windowsInspectScript(layout: WindowsHelperLayout): string {
     `$dir = ${psQuote(layout.dir)}`,
     "$sections = [Security.AccessControl.AccessControlSections]'Owner, Access'",
     '$sidType = [Security.Principal.SecurityIdentifier]',
+    // An install that stopped part way leaves a folder only SYSTEM and Administrators can open,
+    // which installing again repairs.
+    'function Denied($record) {',
+    "  if ($record.CategoryInfo.Category -eq 'PermissionDenied') { return $true }",
+    '  for ($e = $record.Exception; $e; $e = $e.InnerException) { if ($e -is [UnauthorizedAccessException]) { return $true } }',
+    '  return $false',
+    '}',
     'if ([IO.Directory]::Exists($dir)) {',
-    '  $folder = Get-Item -LiteralPath $dir -Force',
-    '  foreach ($item in @($folder) + @(Get-ChildItem -LiteralPath $dir -Force)) {',
-    "    $name = if ($item.FullName -eq $folder.FullName) { '.' } else { $item.Name }",
-    '    $acl = $item.GetAccessControl($sections)',
-    '    "entry`t$name`t$($acl.GetOwner($sidType).Value)"',
-    '    foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {',
-    '      "ace`t$name`t$($rule.IdentityReference.Value)`t$($rule.AccessControlType)`t$($rule.FileSystemRights.value__)"',
+    '  try {',
+    '    $folder = Get-Item -LiteralPath $dir -Force',
+    '    foreach ($item in @($folder) + @(Get-ChildItem -LiteralPath $dir -Force)) {',
+    "      $name = if ($item.FullName -eq $folder.FullName) { '.' } else { $item.Name }",
+    '      $acl = $item.GetAccessControl($sections)',
+    '      "entry`t$name`t$($acl.GetOwner($sidType).Value)"',
+    '      foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {',
+    '        "ace`t$name`t$($rule.IdentityReference.Value)`t$($rule.AccessControlType)`t$($rule.FileSystemRights.value__)"',
+    '      }',
     '    }',
+    '  } catch {',
+    '    if (-not (Denied $_)) { throw }',
+    '    "folder`tdenied"',
     '  }',
     '} else {',
     '  "folder`tmissing"',
@@ -801,19 +816,32 @@ function taskRunLines(layout: WindowsHelperLayout): string[] {
     '  if ($info.LastRunTime) { $ran = ([DateTimeOffset]$info.LastRunTime).ToUnixTimeMilliseconds() }',
     '  "task`t$($task.State)`t$($info.LastTaskResult)`t$ran"',
     '} catch {',
+    "  if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { throw }",
     '  "task`tmissing"',
     '}'
   ]
 }
 
 export interface InspectReport {
+  // false when the folder does not exist.
   folder: boolean
+  // This user cannot list the folder or read an access list in it.
+  folderDenied: boolean
   entries: FolderEntry[]
+  // null when the task is missing or its line cannot be read.
   run: TaskRun | null
+  // The task does not exist, as opposed to a run that cannot be read.
+  taskMissing: boolean
 }
 
 export function parseInspectReport(text: string): InspectReport {
-  const report: InspectReport = { folder: true, entries: [], run: null }
+  const report: InspectReport = {
+    folder: true,
+    folderDenied: false,
+    entries: [],
+    run: null,
+    taskMissing: false
+  }
   const entry = (name: string): FolderEntry => {
     let found = report.entries.find((item) => item.name === name)
     if (!found) {
@@ -826,7 +854,8 @@ export function parseInspectReport(text: string): InspectReport {
     const fields = line.split('\t')
     switch (fields[0]) {
       case 'folder':
-        report.folder = false
+        if (fields[1] === 'missing') report.folder = false
+        if (fields[1] === 'denied') report.folderDenied = true
         break
       case 'entry':
         if (fields.length === 3) entry(fields[1]).owner = fields[2]
@@ -844,6 +873,8 @@ export function parseInspectReport(text: string): InspectReport {
             lastRunMs: Number(fields[3])
           }
           if (Number.isFinite(run.lastResult) && Number.isFinite(run.lastRunMs)) report.run = run
+        } else if (fields.length === 2 && fields[1] === 'missing') {
+          report.taskMissing = true
         }
         break
     }
@@ -989,6 +1020,7 @@ interface InstallCheck {
 }
 
 const NOT_SET_UP = 'the network helper is not set up'
+const CANNOT_CHECK = "the network helper's setup cannot be checked"
 
 function failed(status: LaunchFailure, message: string): FailedLaunch {
   return { kind: 'failed', status, message }
@@ -1013,6 +1045,21 @@ function samePath(a: string, b: string): boolean {
 
 function notSetUp(detail: string): InstallProblem {
   return { status: 'not_installed', message: NOT_SET_UP, detail }
+}
+
+// A check that could not run says nothing about the install, and installing again would not make
+// it run: Lychee would ask for UAC on every start.
+function cannotCheck(detail: string): InstallProblem {
+  return { status: 'unavailable', message: CANNOT_CHECK, detail }
+}
+
+// An installed file this user cannot read is what an interrupted install leaves behind (the copies
+// sit in a folder only SYSTEM and Administrators can open until they are checked), and installing
+// again repairs it. Any other read error is not something an install changes.
+function unreadable(path: string, error: Error): InstallProblem {
+  const code = (error as NodeJS.ErrnoException).code
+  const detail = `${path} cannot be read: ${error.message}`
+  return code === 'EPERM' || code === 'EACCES' ? notSetUp(detail) : cannotCheck(detail)
 }
 
 // The message of an elevated step's exit code when its result file has none.
@@ -1397,7 +1444,9 @@ export class WindowsLauncher implements PlatformLauncher {
     env: HelperEnvironment
   ): Promise<InstallCheck> {
     const hash = (path: string): Promise<string | null | Error> =>
-      this.deps.hashFile(path).catch((error: unknown) => new Error(describe(error)))
+      this.deps
+        .hashFile(path)
+        .catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))))
     const [exe, wintun, query, inspected] = await Promise.all([
       hash(layout.exe),
       hash(layout.wintun),
@@ -1412,23 +1461,26 @@ export class WindowsLauncher implements PlatformLauncher {
     const run = report?.run ?? null
     const problem = (found: InstallProblem): InstallCheck => ({ problem: found, run })
     if (exe === null) return problem(notSetUp(`${layout.exe} is missing`))
-    if (exe instanceof Error) {
-      return problem(notSetUp(`${layout.exe} cannot be read: ${exe.message}`))
+    if (exe instanceof Error) return problem(unreadable(layout.exe, exe))
+    if (!report) {
+      const reason = brief(inspected.stderr) || `exit code ${String(inspected.code)}`
+      return problem(cannotCheck(`the helper folder and task cannot be read: ${reason}`))
+    }
+    if (!report.folder) return problem(notSetUp(`${layout.dir} is missing`))
+    if (report.folderDenied) {
+      return problem(notSetUp(`${layout.dir} cannot be read by this user`))
     }
     if (query.code !== 0) {
-      return problem(notSetUp(`the task ${layout.task} is not registered for this user`))
+      if (report.taskMissing) {
+        return problem(notSetUp(`the task ${layout.task} is not registered for this user`))
+      }
+      const reason = brief(query.stderr) || `exit code ${String(query.code)}`
+      return problem(cannotCheck(`schtasks cannot read the task ${layout.task}: ${reason}`))
     }
-    if (!report) {
-      return problem(
-        notSetUp(`the helper folder cannot be checked: ${brief(inspected.stderr) || 'no answer'}`)
-      )
-    }
-    const acl = report.folder ? installedAclProblem(report.entries) : 'the folder is missing'
+    const acl = installedAclProblem(report.entries)
     if (acl) return problem(notSetUp(`${layout.dir} is not safe to run from: ${acl}`))
     if (wintun === null) return problem(notSetUp(`${layout.wintun} is missing`))
-    if (wintun instanceof Error) {
-      return problem(notSetUp(`${layout.wintun} cannot be read: ${wintun.message}`))
-    }
+    if (wintun instanceof Error) return problem(unreadable(layout.wintun, wintun))
     if (exe !== expected.exe) {
       const message = await this.versionMessage(layout, env)
       return problem({ status: 'out_of_date', message, detail: `${layout.exe} has SHA-256 ${exe}` })

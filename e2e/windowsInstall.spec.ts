@@ -121,12 +121,20 @@ class FakeWindows {
   serverImage = LAYOUT.exe
   processExit: number | null = null
   now = 1_000_000
+  // Ways a check can fail without saying anything about the install.
+  exeError: NodeJS.ErrnoException | null = null
+  inspectError: string | null = null
+  queryError: string | null = null
+  folderDenied = false
 
   deps(): Partial<WindowsLauncherDeps> {
     return {
       exec: this.exec,
       identity: async () => ({ sid: SID, administrator: this.administrator }),
-      hashFile: async (path) => this.hashOf(path),
+      hashFile: async (path) => {
+        if (path === LAYOUT.exe && this.exeError) throw this.exeError
+        return this.hashOf(path)
+      },
       readText: async (path) => {
         if (path !== join(RESOURCES, 'app.asar', 'out', 'main', 'netd-helper.json')) {
           throw new Error(`no file ${path}`)
@@ -183,6 +191,7 @@ class FakeWindows {
     })
     if (file === 'C:\\Windows\\System32\\schtasks.exe') {
       if (args[0] === '/Query') {
+        if (this.queryError) return { code: 1, stdout: Buffer.alloc(0), stderr: this.queryError }
         if (!this.registered) return { code: 1, stdout: Buffer.alloc(0), stderr: 'ERROR' }
         return ok(utf16WithBom(this.registered))
       }
@@ -191,9 +200,15 @@ class FakeWindows {
     if (file === 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe') {
       const at = args.indexOf('-EncodedCommand')
       const script = at >= 0 ? decodeCommand(args[at + 1]) : ''
-      const task = `task\t${this.run.state}\t${this.run.lastResult}\t${this.run.lastRunMs}`
+      const task = this.registered
+        ? `task\t${this.run.state}\t${this.run.lastResult}\t${this.run.lastRunMs}`
+        : 'task\tmissing'
       if (script.includes('GetAccessControl')) {
+        if (this.inspectError) {
+          return { code: 1, stdout: Buffer.alloc(0), stderr: this.inspectError }
+        }
         if (!this.installed) return ok(`folder\tmissing\n${task}\n`)
+        if (this.folderDenied) return ok(`entry\t.\tS-1-5-32-544\nfolder\tdenied\n${task}\n`)
         const lines = Object.entries(this.acl).flatMap(([name, { owner, aces }]) => [
           `entry\t${name}\t${owner}`,
           ...aces.map((ace) => `ace\t${name}\t${ace.sid}\t${ace.type}\t${ace.rights}`)
@@ -406,8 +421,18 @@ test.describe('the helper folder', () => {
     )
     expect(parseInspectReport('folder\tmissing\ntask\tmissing\n')).toEqual({
       folder: false,
+      folderDenied: false,
       entries: [],
-      run: null
+      run: null,
+      taskMissing: true
+    })
+    expect(parseInspectReport('folder\tdenied\n')).toMatchObject({
+      folder: true,
+      folderDenied: true
+    })
+    expect(parseInspectReport('task\tRunning\tx\t0\n')).toMatchObject({
+      run: null,
+      taskMissing: false
     })
   })
 })
@@ -491,6 +516,56 @@ test.describe('the Windows launcher', () => {
 
     expect(await launcher.launch(BUNDLED, environment(), write)).toMatchObject({ kind: 'launched' })
     expect(windows.elevated).toHaveLength(0)
+  })
+
+  test('a check that cannot run is not a reason to install again', async () => {
+    const windows = new FakeWindows()
+    windows.install()
+    const launcher = launcherFor(windows)
+    const log: string[] = []
+    const write = (line: string): void => void log.push(line)
+    const cannotCheck = {
+      kind: 'failed',
+      status: 'unavailable',
+      message: "the network helper's setup cannot be checked"
+    }
+
+    windows.inspectError =
+      'Cannot invoke method. Method invocation is supported only on core types.'
+    expect(await launcher.launch(BUNDLED, environment(), write)).toEqual(cannotCheck)
+    expect(log.pop()).toMatch(/cannot be read: Cannot invoke method/)
+    windows.inspectError = null
+
+    windows.queryError = 'ERROR: Access is denied.'
+    expect(await launcher.launch(BUNDLED, environment(), write)).toEqual(cannotCheck)
+    expect(log.pop()).toMatch(/schtasks cannot read the task .*: ERROR: Access is denied\./)
+    windows.queryError = null
+
+    windows.exeError = Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+    expect(await launcher.launch(BUNDLED, environment(), write)).toEqual(cannotCheck)
+    // What an interrupted install leaves: copies only SYSTEM and Administrators can read.
+    windows.exeError = Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' })
+    expect(await launcher.launch(BUNDLED, environment(), write)).toMatchObject({
+      status: 'not_installed'
+    })
+    windows.exeError = null
+    windows.folderDenied = true
+    expect(await launcher.launch(BUNDLED, environment(), write)).toMatchObject({
+      status: 'not_installed'
+    })
+    expect(log.pop()).toMatch(/Lychee Network Helper cannot be read by this user/)
+    windows.folderDenied = false
+
+    // After an install, a check that still cannot run reports it once instead of prompting again.
+    windows.inspectError = 'Cannot invoke method.'
+    expect(await launcher.install(BUNDLED, environment(), write)).toMatchObject({
+      status: 'unavailable',
+      message: expect.stringMatching(/^the network helper was set up, but /)
+    })
+    expect(await launcher.launch(BUNDLED, environment(), write)).toEqual(cannotCheck)
+    expect(windows.elevated).toHaveLength(1)
+    windows.inspectError = null
+    expect(await launcher.launch(BUNDLED, environment(), write)).toMatchObject({ kind: 'launched' })
   })
 
   test('a standard account gets the administrator message and no prompt', async () => {
