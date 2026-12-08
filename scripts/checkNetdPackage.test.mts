@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
-import { PE_SUBSYSTEM, readPeHeader } from './check-netd-package.mjs'
+import { PE_SUBSYSTEM, checkHelperHash, readPeHeader } from './check-netd-package.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const windowsHelper = join(root, 'build', 'netd', 'win-x64', 'lychee-netd.exe')
@@ -70,4 +72,21 @@ test('a file that is not a whole PE header is refused', () => {
   const noSignature = Buffer.from(image)
   noSignature.writeUInt32LE(0, 0x80)
   assert.throws(() => readPeHeader(noSignature), /has no PE signature/)
+})
+
+test('the packaged helper must be unsigned and match the hash in the manifest', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lychee-helper-hash-'))
+  try {
+    const exe = join(dir, 'lychee-netd.exe')
+    const unsigned = peImage({ subsystem: 2 })
+    const sha256 = createHash('sha256').update(unsigned).digest('hex')
+    writeFileSync(exe, unsigned)
+    checkHelperHash(exe, { sha256 })
+    assert.throws(() => checkHelperHash(exe, { sha256: '0'.repeat(64) }), /does not match/)
+    // A signed exe no longer matches the hash beforePack took, whatever the manifest says.
+    writeFileSync(exe, peImage({ subsystem: 2, security: [0x4000, 0x2a8] }))
+    assert.throws(() => checkHelperHash(exe, { sha256 }), /is Authenticode-signed/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

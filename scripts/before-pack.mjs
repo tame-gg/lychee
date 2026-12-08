@@ -30,7 +30,8 @@ export default async function beforePack(context) {
 // The hash is of the helper as built. With a certificate configured, electron-builder re-signs a
 // Windows exe while copying it, and osx-sign signs the macOS helper after afterPack, so the value
 // describes the shipped file only in an unsigned build. check-netd-package.mjs compares the two
-// for an unsigned Windows helper. Windows arm64 ships no helper, so its hash is null.
+// for the Windows helper, and refuses a signed one. Windows arm64 ships no helper, so its hash is
+// null.
 function writeHelperManifest(target, binaryName) {
   const binary = join(root, 'build', 'netd', target, binaryName)
   const manifest = {

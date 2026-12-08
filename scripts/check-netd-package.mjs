@@ -109,16 +109,17 @@ function readHelperManifest(resourcesDir, target) {
 
 // The Windows helper install requires its Program Files copy to match the hash in app.asar, so
 // that hash must be the shipped exe's. With a certificate configured, electron-builder signs the
-// exe while copying it, after beforePack hashed it: a signed helper needs an Authenticode check
-// in the install instead, which is not built yet, so the hash is not compared for one.
-function checkHelperHash(binary, manifest) {
+// exe while copying it, after beforePack hashed it, and every install would then refuse the
+// helper. A signed helper needs an Authenticode check in the install instead, which is not built
+// yet, so a signed exe fails the package here rather than shipping a helper that cannot install.
+export function checkHelperHash(binary, manifest) {
   const image = readFileSync(binary)
   if (readPeHeader(image, binary).security.size !== 0) {
-    console.warn(
-      `check-netd-package: ${binary} is Authenticode-signed, so the hash in ${HELPER_MANIFEST} ` +
-        '(taken before signing) does not describe it; skipping the hash check'
+    throw new Error(
+      `${binary} is Authenticode-signed, but ${HELPER_MANIFEST} holds the hash of the exe before ` +
+        'signing, so the helper install would refuse it. Signed helpers need the Authenticode ' +
+        'check in the install, which is not built yet; build the Windows package unsigned.'
     )
-    return
   }
   const digest = createHash('sha256').update(image).digest('hex')
   if (digest !== manifest.sha256) {
