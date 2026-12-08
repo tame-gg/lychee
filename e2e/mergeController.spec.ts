@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { createConnection, Socket } from 'node:net'
+import { createConnection, createServer, Socket } from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { TAILSCALE_EXIT_NODE_MESSAGE } from '../src/shared/mergeMessages'
 import { DEFAULT_MERGE_SETTINGS } from '../src/shared/mergeSettings'
@@ -88,9 +88,14 @@ function manualProcess(pid: number | null): {
   }
 }
 
-// A socket factory whose connections the test can cut, after which every connect is refused:
-// a Lychee that died without sending quit.
-function severable(): { connect: (path: string) => Socket; sever: () => void } {
+// A socket factory whose connections the test can cut, after which every connect is refused
+// until it is restored: a Lychee that died without sending quit, or one that cannot reach the
+// helper for a while.
+function severable(): {
+  connect: (path: string) => Socket
+  sever: () => void
+  restore: () => void
+} {
   const sockets: Socket[] = []
   let severed = false
   return {
@@ -109,8 +114,18 @@ function severable(): { connect: (path: string) => Socket; sever: () => void } {
     sever: () => {
       severed = true
       for (const socket of sockets) socket.destroy()
+    },
+    restore: () => {
+      severed = false
     }
   }
+}
+
+function exitNodeStatus(): string {
+  return readFileSync(
+    join(__dirname, '../src/main/network/merge/fixtures/tailscale-exit-node-on.json'),
+    'utf8'
+  )
 }
 
 /** A FailedLaunch is returned as is, as NativeLauncher does for a helper that exits at once. */
@@ -818,6 +833,15 @@ test.describe('reconnect', () => {
     await expect.poll(() => h.status()).toBe('reconnecting')
     await h.controller.setMerging(false)
     expect(h.stored().enabled).toBe(false)
+    // Nothing live is shown for a switch that reads off, whatever the helper does meanwhile.
+    for (const state of [h.controller.state(), h.pushes.at(-1)]) {
+      expect(state).toMatchObject({ helperState: 'off', tun: { name: null, open: false } })
+      expect(state?.totals?.link_in_bps).toBe(0)
+      expect(state?.adapters.map((adapter) => [adapter.link_in_bps, adapter.state])).toEqual([
+        [0, 'none'],
+        [0, 'none']
+      ])
+    }
     fake.setRejectPeers(false)
     await expect.poll(() => fake.view.session).toBe(2)
     await expect.poll(() => fake.view.state).toBe('off')
@@ -827,6 +851,37 @@ test.describe('reconnect', () => {
     await h.controller.setMerging(true)
     expect(h.status()).toBe('on')
     expect(h.launcher.calls).toBe(1)
+  })
+
+  test('a helper another client takes while reconnecting is unavailable, with nothing live left', async ({
+    make,
+    netd
+  }) => {
+    const link = severable()
+    const h = make({ connect: link.connect, timing: { graceMs: 5000 } })
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    expect(h.controller.state().adapters[0].link_in_bps).toBeGreaterThan(0)
+    link.sever()
+    await expect.poll(() => h.status()).toBe('reconnecting')
+    const holder = await netd.connect()
+    await netd.hello(holder)
+    link.restore()
+    await expect.poll(() => h.status()).toBe('unavailable')
+    expect(h.controller.state().message).toBe(BUSY_MESSAGE)
+    for (const state of [h.controller.state(), h.pushes.at(-1)]) {
+      expect(state).toMatchObject({
+        helper: null,
+        helperState: 'off',
+        tun: { name: null, open: false },
+        totals: { link_in_bps: 0, active_flows: 0 }
+      })
+      expect(state?.adapters.map((adapter) => [adapter.link_in_bps, adapter.state])).toEqual([
+        [0, 'none'],
+        [0, 'none']
+      ])
+    }
+    expect(h.stored().enabled).toBe(true)
   })
 
   test('a launched wrapper that exits 4 while attached hands over to the helper it reached', async ({
@@ -959,16 +1014,136 @@ test.describe('reattaching', () => {
     make,
     netd
   }) => {
-    const old = await netd.start({ helperVersion: '0.1.0' })
-    const h = make()
+    // A live pid, so only the socket going away can end the wait.
+    const old = await netd.start({ helperVersion: '0.1.0', pid: process.pid })
+    const quit = old.holdNext('quit')
+    const order: string[] = []
+    void old.exited.then(() => order.push('old exited'))
+    const h = make({ timing: { graceMs: 5000 } })
     h.launcher.existing = async () => [{ path: netd.path }]
+    const original = h.launcher.launch.bind(h.launcher)
+    h.launcher.launch = async () => {
+      order.push('launch')
+      return original()
+    }
     await h.controller.start()
-    await h.controller.setMerging(true)
+    const turnedOn = h.controller.setMerging(true)
+    await old.nextRequest('quit')
+    // Past the quit timeout: the old helper still listens, so nothing is launched yet.
+    await sleep(500)
+    expect(h.launcher.calls).toBe(0)
+    quit.release()
+    await turnedOn
     expect((await old.exited).code).toBe(0)
+    expect(order).toEqual(['old exited', 'launch'])
     expect(h.launcher.calls).toBe(1)
     expect(h.status()).toBe('on')
     expect(h.launcher.fake).not.toBe(old)
     expect(h.launcher.fake.view.state).toBe('on')
+  })
+
+  test('a connect-only helper of another version is out of date, with nothing launched', async ({
+    make,
+    netd
+  }) => {
+    const old = await netd.start({ helperVersion: '0.1.0' })
+    const h = make()
+    h.launcher.existing = async () => [{ path: netd.path, connectOnly: true }]
+    await h.controller.start()
+    const started = Date.now()
+    await h.controller.setMerging(true)
+    expect(Date.now() - started).toBeLessThan(1000)
+    expect(h.status()).toBe('out_of_date')
+    expect(h.controller.state().message).toBe(
+      `the network helper is version 0.1.0, Lychee is ${VERSION}`
+    )
+    expect(h.launcher.calls).toBe(0)
+    expect((await old.exited).code).toBe(0)
+    expect(h.stored().enabled).toBe(true)
+  })
+
+  test('a helper whose session another client holds is reported busy at once, with nothing launched', async ({
+    make,
+    netd
+  }) => {
+    await netd.start({ helperVersion: VERSION })
+    const holder = await netd.connect()
+    await netd.hello(holder)
+    const h = make()
+    h.launcher.existing = async () => [{ path: netd.path }]
+    await h.controller.start()
+    const started = Date.now()
+    await h.controller.setMerging(true)
+    expect(Date.now() - started).toBeLessThan(1000)
+    expect(h.status()).toBe('unavailable')
+    expect(h.controller.state().message).toBe(BUSY_MESSAGE)
+    expect(h.launcher.calls).toBe(0)
+    expect(h.stored().enabled).toBe(true)
+  })
+
+  test('a pipe check failing with ERROR_PIPE_BUSY while reattaching is tried again', async ({
+    make,
+    netd
+  }) => {
+    const running = await netd.start({ helperVersion: VERSION, pid: process.pid })
+    const h = make({ platform: 'win32' })
+    let checks = 0
+    h.launcher.existing = async () => [
+      {
+        path: netd.path,
+        verify: async () => {
+          checks++
+          if (checks === 1) {
+            throw new WindowsError(
+              ERROR_PIPE_BUSY,
+              'cannot open \\\\.\\pipe\\lychee-netd-S-1-5-21-1'
+            )
+          }
+        }
+      }
+    ]
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    expect(checks).toBe(2)
+    expect(running.connections).toBe(2)
+    expect(h.launcher.calls).toBe(0)
+    expect(h.status()).toBe('on')
+    expect(running.view.state).toBe('on')
+  })
+
+  test('a candidate whose pipe belongs to another process is left alone, and a helper is launched', async ({
+    make,
+    netd
+  }) => {
+    const squatted = `${netd.path}.squat`
+    const accepted: Socket[] = []
+    const squatter = createServer((socket) => accepted.push(socket))
+    await new Promise<void>((resolve) => squatter.listen(squatted, resolve))
+    try {
+      const h = make({ platform: 'win32' })
+      const received: Buffer[] = []
+      squatter.on('connection', (socket) => socket.on('data', (chunk) => received.push(chunk)))
+      h.launcher.existing = async () => [
+        {
+          path: squatted,
+          verify: async () => {
+            throw new Error('the pipe belongs to another process (pid 7777)')
+          }
+        }
+      ]
+      await h.controller.start()
+      await h.controller.setMerging(true)
+      expect(accepted).toHaveLength(1)
+      expect(received).toEqual([])
+      expect(h.launcher.calls).toBe(1)
+      expect(h.status()).toBe('on')
+      expect(h.logs).toContain(
+        `not reattaching to the network helper at ${squatted}: the pipe belongs to another process (pid 7777)`
+      )
+    } finally {
+      for (const socket of accepted) socket.destroy()
+      await new Promise<void>((resolve) => squatter.close(() => resolve()))
+    }
   })
 
   test('a launch that hits the last session helper waits for it and launches again once it is gone', async ({
@@ -976,9 +1151,8 @@ test.describe('reattaching', () => {
     netd
   }) => {
     const running = await netd.start({ helperVersion: VERSION })
-    // Another client holds its session, so it cannot be reattached to.
-    const holder = await netd.connect()
-    await netd.hello(holder)
+    // It closes every connection before hello, as while it shuts down: nothing to reattach to.
+    running.setRejectPeers(true)
     const h = make()
     h.launcher.existing = async () => [{ path: netd.path }]
     h.launcher.outcomes = [
@@ -996,7 +1170,7 @@ test.describe('reattaching', () => {
     // The first try before the launch, then at least one while waiting.
     await running.waitForConnections(3)
     expect(h.launcher.calls).toBe(1)
-    await holder.request({ id: 2, cmd: 'quit' })
+    running.crash(0)
     expect((await running.exited).code).toBe(0)
     await turnedOn
     expect(h.launcher.calls).toBe(2)
@@ -1010,9 +1184,8 @@ test.describe('reattaching', () => {
     make,
     netd
   }) => {
-    await netd.start({ helperVersion: VERSION })
-    const holder = await netd.connect()
-    await netd.hello(holder)
+    const running = await netd.start({ helperVersion: VERSION })
+    running.setRejectPeers(true)
     const h = make()
     h.launcher.existing = async () => [{ path: netd.path }]
     h.launcher.outcomes = [
@@ -1026,6 +1199,34 @@ test.describe('reattaching', () => {
     expect(h.controller.state().message).toBe(SELF_CONFLICT_MESSAGE)
     expect(h.launcher.calls).toBe(1)
     expect(h.stored().enabled).toBe(true)
+  })
+
+  test('switching off while waiting for the last session helper launches nothing more', async ({
+    make,
+    netd
+  }) => {
+    const running = await netd.start({ helperVersion: VERSION })
+    running.setRejectPeers(true)
+    const h = make()
+    h.launcher.existing = async () => [{ path: netd.path }]
+    h.launcher.outcomes = [
+      {
+        kind: 'failed',
+        status: 'another_tool',
+        message: SELF_CONFLICT_MESSAGE,
+        selfConflict: true
+      },
+      'serve'
+    ]
+    await h.controller.start()
+    const turnedOn = h.controller.setMerging(true)
+    await running.waitForConnections(2)
+    await h.controller.setMerging(false)
+    running.crash(0)
+    await turnedOn
+    expect(h.launcher.calls).toBe(1)
+    expect(h.status()).toBe('off')
+    expect(h.stored().enabled).toBe(false)
   })
 })
 
@@ -1103,6 +1304,85 @@ test.describe('setup', () => {
     expect(h.launcher.calls).toBe(1)
   })
 
+  test('no setup prompt appears once the switch went off during the launch', async ({ make }) => {
+    const h = make()
+    let installs = 0
+    h.launcher.install = async () => {
+      installs++
+      return { kind: 'installed' }
+    }
+    let launched!: () => void
+    const launching = new Promise<void>((resolve) => (launched = resolve))
+    h.launcher.launch = async () => {
+      h.launcher.calls++
+      launched()
+      await sleep(200)
+      return {
+        kind: 'failed',
+        status: 'not_installed',
+        message: 'the network helper is not set up'
+      }
+    }
+    await h.controller.start()
+    const turnedOn = h.controller.setMerging(true)
+    await launching
+    await h.controller.setMerging(false)
+    await turnedOn
+    expect(installs).toBe(0)
+    expect(h.launcher.calls).toBe(1)
+    expect(h.status()).toBe('off')
+    expect(h.stored().enabled).toBe(false)
+  })
+
+  test('Set up while merging keeps merging, even when the prompt is cancelled', async ({
+    make,
+    netd
+  }) => {
+    const h = make()
+    h.launcher.install = async () => ({
+      kind: 'failed',
+      status: 'needs_permission',
+      message: PERMISSION_MESSAGE
+    })
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    const before = h.pushes.length
+    await h.controller.installHelper()
+    expect(h.status()).toBe('on')
+    expect(h.stored().enabled).toBe(true)
+    expect(h.pushes.slice(before).map((push) => push.status)).not.toContain('starting')
+    netd.clock.advance(1000)
+    await expect.poll(() => h.controller.state().history.down.en0?.length).toBe(2)
+    expect(h.status()).toBe('on')
+    expect(h.launcher.fake.view.state).toBe('on')
+    expect(h.logs).toContain(`the network helper was not set up: ${PERMISSION_MESSAGE}`)
+  })
+
+  test('Set up does not start combining while a Tailscale exit node is in use', async ({
+    make
+  }) => {
+    let tailscale: string | null = null
+    const h = make({ settings: { enabled: true }, readTailscaleStatus: async () => tailscale })
+    let installs = 0
+    h.launcher.install = async () => {
+      installs++
+      return { kind: 'installed' }
+    }
+    h.launcher.outcomes = [
+      { kind: 'failed', status: 'not_installed', message: 'the network helper is not set up' },
+      'serve'
+    ]
+    await h.controller.start()
+    expect(h.status()).toBe('not_installed')
+    tailscale = exitNodeStatus()
+    await h.controller.installHelper()
+    expect(installs).toBe(1)
+    expect(h.launcher.calls).toBe(1)
+    expect(h.status()).toBe('exit_node')
+    expect(h.controller.state().message).toBe(TAILSCALE_EXIT_NODE_MESSAGE)
+    expect(h.stored().enabled).toBe(false)
+  })
+
   test('Set up with the switch off sets up only', async ({ make }) => {
     const h = make()
     let installs = 0
@@ -1141,6 +1421,85 @@ test.describe('setup', () => {
       message: PERMISSION_MESSAGE
     })
     await expect(h.controller.removeHelper()).rejects.toThrow(PERMISSION_MESSAGE)
+  })
+
+  test('removing the helper with the switch off shows that nothing runs any more', async ({
+    make,
+    netd
+  }) => {
+    const h = make()
+    h.launcher.uninstall = async () => ({ kind: 'removed' })
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    await h.controller.setMerging(false)
+    netd.clock.advance(1000)
+    await expect.poll(() => h.controller.state().history.down.en0?.length).toBe(2)
+    expect(h.pushes.at(-1)?.helper).not.toBeNull()
+    await h.controller.removeHelper()
+    for (const state of [h.controller.state(), h.pushes.at(-1)]) {
+      expect(state).toMatchObject({
+        status: 'off',
+        helper: null,
+        helperState: 'off',
+        tun: { name: null, open: false },
+        totals: { link_in_bps: 0, link_out_bps: 0, active_flows: 0 }
+      })
+      expect(state?.adapters.map((adapter) => adapter.link_in_bps)).toEqual([0, 0])
+    }
+  })
+
+  test('removing a helper that does not acknowledge quit never reconnects to it', async ({
+    make
+  }) => {
+    const h = make()
+    let removals = 0
+    h.launcher.uninstall = async () => {
+      removals++
+      return { kind: 'removed' }
+    }
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    const fake = h.launcher.fake
+    fake.holdNext('quit')
+    await h.controller.removeHelper()
+    expect(removals).toBe(1)
+    expect(h.logs).toContain('quit: no acknowledgement')
+    expect(h.logs).toContain('quit: killing helper')
+    expect(h.status()).toBe('off')
+    expect(h.controller.state().helper).toBeNull()
+    // Longer than a reconnect attempt and the helper's exit report.
+    await sleep(500)
+    expect(fake.connections).toBe(1)
+    expect(h.controller.state().helper).toBeNull()
+    expect(h.status()).toBe('off')
+    expect(h.pushes.map((push) => push.status)).not.toContain('reconnecting')
+    expect(h.pushes.map((push) => push.status)).not.toContain('stopped')
+  })
+
+  test('turning merging on while the helper is being removed waits for the removal', async ({
+    make
+  }) => {
+    const h = make()
+    let removing!: () => void
+    const removed = new Promise<void>((resolve) => (removing = resolve))
+    let finish!: () => void
+    h.launcher.uninstall = async () => {
+      removing()
+      await new Promise<void>((resolve) => (finish = resolve))
+      return { kind: 'removed' }
+    }
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    const removal = h.controller.removeHelper()
+    await removed
+    const turnedOn = h.controller.setMerging(true)
+    await sleep(200)
+    expect(h.launcher.calls).toBe(1)
+    finish()
+    await removal
+    await turnedOn
+    expect(h.launcher.calls).toBe(2)
+    expect(h.status()).toBe('on')
   })
 
   test('a launcher without a setup step refuses Set up and Remove', async ({ make }) => {
@@ -1182,10 +1541,7 @@ test.describe('pushes', () => {
 test('an active Tailscale exit node refuses to merge and does not start the helper', async ({
   make
 }) => {
-  const status = readFileSync(
-    join(__dirname, '../src/main/network/merge/fixtures/tailscale-exit-node-on.json'),
-    'utf8'
-  )
+  const status = exitNodeStatus()
   const h = make({ readTailscaleStatus: async () => status, settings: { enabled: true } })
   await h.controller.start()
   expect(h.launcher.calls).toBe(0)
