@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/tame-gg/lychee/native/netd/internal/control"
+	"github.com/tame-gg/lychee/native/netd/internal/logx"
 	"github.com/tame-gg/lychee/native/netd/internal/platform"
 )
 
@@ -32,6 +33,12 @@ func TestServeWithoutPrivilege(t *testing.T) {
 	if platform.IsAdmin() {
 		t.Skip("running with the privilege the helper needs")
 	}
+	saved := newEngine
+	t.Cleanup(func() { newEngine = saved })
+	newEngine = func() *realEngine {
+		t.Error("serve built the engine without privilege")
+		return newTestEngine(&fakeNet{})
+	}
 	want := control.ExitRefused
 	if runtime.GOOS == "windows" {
 		want = control.ExitNeedsAdmin
@@ -42,6 +49,67 @@ func TestServeWithoutPrivilege(t *testing.T) {
 	}
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("refused start created %s: %v", path, err)
+	}
+}
+
+// TestServeClearsStaleOnceTheLockIsHeld runs serve with a fake preflight and
+// an engine whose discovery and stale cleanup are fakes. The cleanup must not
+// run when preflight refuses, because another helper may then own the routes.
+// It must run before the control path is created: the path below is one that
+// Listen refuses on every platform without creating anything, so a cleanup
+// placed after Listen would not run at all.
+func TestServeClearsStaleOnceTheLockIsHeld(t *testing.T) {
+	savedPreflight, savedEngine := systemPreflight, newEngine
+	t.Cleanup(func() {
+		systemPreflight, newEngine = savedPreflight, savedEngine
+		logx.SetOutput(os.Stdout)
+	})
+	path := string(filepath.Separator) + "lychee-netd-test.sock"
+	cases := []struct {
+		name  string
+		fake  fakePreflight
+		calls []string
+	}{
+		{name: "own lock held", fake: fakePreflight{ownLockHeld: true}},
+		{name: "net-merge holds its lock", fake: fakePreflight{netMerge: true}},
+		{name: "all checks pass", calls: []string{"stale", "discover"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := c.fake
+			systemPreflight = f.deps()
+			var calls []string
+			var eng *realEngine
+			newEngine = func() *realEngine {
+				eng = newTestEngine(&fakeNet{during: func() { calls = append(calls, "discover") }})
+				eng.stale = func() []string {
+					calls = append(calls, "stale")
+					return nil
+				}
+				return eng
+			}
+			code := serve([]string{"--control", path})
+			if !reflect.DeepEqual(calls, c.calls) {
+				t.Errorf("calls = %q, want %q", calls, c.calls)
+			}
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("serve created %s: %v", path, err)
+			}
+			if c.calls == nil {
+				if code != control.ExitConflict || eng != nil {
+					t.Errorf("serve = %d and built an engine: %v; want %d and none", code, eng != nil, control.ExitConflict)
+				}
+				return
+			}
+			if code != control.ExitRefused && code != control.ExitNeedsAdmin {
+				t.Errorf("serve = %d, want Listen to refuse %s", code, path)
+			}
+			select {
+			case <-eng.stop:
+			default:
+				t.Error("serve left the engine running after Listen refused")
+			}
+		})
 	}
 }
 

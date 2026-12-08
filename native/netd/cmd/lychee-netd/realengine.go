@@ -35,6 +35,7 @@ type realEngine struct {
 	lastTick  time.Time
 	discover  func([]string, map[string]float64) ([]nics.Nic, []nics.Skip, error)
 	octets    func(int) (uint64, uint64, bool)
+	stale     func() []string
 }
 
 func newRealEngine() *realEngine {
@@ -52,11 +53,20 @@ func newRealEngine() *realEngine {
 		stop:      make(chan struct{}),
 		discover:  nics.DiscoverNicsDetailed,
 		octets:    nics.Octets,
+		stale:     tun.CleanupStale,
 	}
 	return e
 }
 
+// start removes what an earlier helper left behind when it did not shut
+// down, then runs the first discovery and starts the loops. serve calls it
+// only once the single-instance lock is held, so no other helper can own the
+// routes and rules the cleanup removes, and a running net-merge has already
+// made the helper exit. The cleanup comes before discovery because on Linux
+// a leftover default route in one of the helper's own tables would make its
+// adapter look connected.
 func (e *realEngine) start() {
+	e.clearStale()
 	e.rescan()
 	go e.sched.RunProbes(e.stop)
 	go e.rescanLoop()
@@ -333,8 +343,16 @@ func (e *realEngine) SetWeight(name string, weight float64, auto bool) error {
 }
 
 func (e *realEngine) Cleanup() error {
-	tun.CleanupStale()
+	e.clearStale()
 	return nil
+}
+
+// clearStale runs tun.CleanupStale and logs each thing it removed or put
+// back. Nothing is logged when there was nothing to clear.
+func (e *realEngine) clearStale() {
+	for _, line := range e.stale() {
+		logx.Printf("cleanup: %s\n", line)
+	}
 }
 
 var _ control.Engine = (*realEngine)(nil)
