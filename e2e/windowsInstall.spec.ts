@@ -724,7 +724,16 @@ test.describe('the elevated step', () => {
     expect(outer.length).toBeLessThan(32_000)
   })
 
-  test('reads nothing from %TEMP% and pins PowerShell to its own modules', () => {
+  test('reads nothing from %TEMP% and pins PowerShell to its own modules', async () => {
+    let outer = ''
+    const exec: Exec = async (_file, args) => {
+      outer = args[args.length - 1]
+      return { code: 0, stdout: Buffer.alloc(0), stderr: '' }
+    }
+    await elevateWithUac(exec, 'exit 0', WINDOWS_ENV)
+    // The command that asks UAC holds no double quotes, so it pins the path without them.
+    expect(outer.split('; ')[0]).toBe("$env:PSModulePath = $PSHOME + '\\Modules'")
+    expect(outer).not.toMatch(/-File\b|Get-Content|ReadAll|\$env:TEMP|\$env:TMP/i)
     const scripts = [
       script(`${RESOURCES}\\helper`),
       windowsRemoveScript({ layout: LAYOUT, resultPath: 'C:\\Temp\\x\\result.txt' }),

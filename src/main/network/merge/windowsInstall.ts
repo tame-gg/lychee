@@ -469,8 +469,10 @@ export function decodeCommand(encoded: string): string {
 
 // Every script starts by pinning PowerShell's module path to its own modules. Windows PowerShell
 // otherwise looks in the user's Documents first, and the elevated step would load whatever a
-// program running as the user put there under a module's name.
+// program running as the user put there under a module's name. The command that asks UAC is no
+// exception (it loads Start-Process), but cannot hold double quotes, so it uses PIN_MODULES_PLAIN.
 const PIN_MODULES = '$env:PSModulePath = "$PSHOME\\Modules"'
+const PIN_MODULES_PLAIN = "$env:PSModulePath = $PSHOME + '\\Modules'"
 
 // The machinery the two elevated scripts share: the system tools by full path, and a result file in
 // a folder the caller made in its temporary folder. The file is always created new, so it never
@@ -926,6 +928,7 @@ export async function elevateWithUac(
   const powershell = powershellPath(env)
   const inner = [...POWERSHELL_ARGS, '-EncodedCommand', encodedCommand(script)].join(' ')
   const outer = [
+    PIN_MODULES_PLAIN,
     "$ErrorActionPreference = 'Stop'",
     `try { $p = Start-Process -FilePath ${psQuote(powershell)} -ArgumentList ${psQuote(inner)} -Verb RunAs -Wait -PassThru -WindowStyle Hidden -WorkingDirectory ${psQuote(systemTool(env))} } catch { $code = 1; $e = $_.Exception; while ($e) { if ($e -is [ComponentModel.Win32Exception]) { $code = $e.NativeErrorCode; break }; $e = $e.InnerException }; [Console]::Error.WriteLine($_.Exception.Message); exit $code }`,
     'if ($null -eq $p.ExitCode) { exit 1 }',
