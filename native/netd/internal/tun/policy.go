@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 )
 
 // Linux routes a packet by its destination alone, so while the /1 capture
@@ -213,6 +214,29 @@ func diffPolicy[T comparable](have, want []T) (add, del []T) {
 		}
 	}
 	return add, del
+}
+
+// policyErrors keeps several failures on one line. The helper's log sink
+// turns each line into its own log event, and only a line that starts with
+// "warning:" is a warning, so errors.Join's newlines would split one warning
+// into several.
+type policyErrors []error
+
+func (e policyErrors) Error() string {
+	msgs := make([]string, len(e))
+	for i, err := range e {
+		msgs[i] = err.Error()
+	}
+	return strings.Join(msgs, "; ")
+}
+
+func (e policyErrors) Unwrap() []error { return e }
+
+func joinPolicyErrors(errs []error) error {
+	if len(errs) == 0 {
+		return nil
+	}
+	return policyErrors(errs)
 }
 
 func comparePolicyRules(a, b policyRule) int {

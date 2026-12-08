@@ -1,8 +1,11 @@
 package tun
 
 import (
+	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -342,5 +345,23 @@ func TestDiffPolicyDuplicates(t *testing.T) {
 	add, del = diffPolicy([]policyRule{a, a}, []policyRule{b, b})
 	if !slices.Equal(add, []policyRule{b}) || !slices.Equal(del, []policyRule{a, a}) {
 		t.Errorf("stale duplicates: add %v, del %v", add, del)
+	}
+}
+
+func TestJoinPolicyErrors(t *testing.T) {
+	if err := joinPolicyErrors(nil); err != nil {
+		t.Errorf("no errors: %v", err)
+	}
+	exists := errors.New("file exists")
+	err := joinPolicyErrors([]error{
+		errors.New("IPv4 table 52002 is in use by another program"),
+		fmt.Errorf("add %v: %w", srcRule("192.168.1.10/32", 52002), exists),
+	})
+	want := "IPv4 table 52002 is in use by another program; add ip -4 rule pref 32701 from 192.168.1.10 lookup 52002: file exists"
+	if got := err.Error(); got != want || strings.Contains(got, "\n") {
+		t.Errorf("message:\n got %q\nwant %q", got, want)
+	}
+	if !errors.Is(err, exists) {
+		t.Errorf("errors.Is lost the cause")
 	}
 }

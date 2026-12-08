@@ -112,7 +112,7 @@ func syncPolicy(stop chan struct{}) error {
 	if err := applyPolicy(addRules, delRules, addRoutes, delRoutes); err != nil {
 		errs = append(errs, err)
 	}
-	return errors.Join(errs...)
+	return joinPolicyErrors(errs)
 }
 
 // policyAdapters lists every up adapter that has a default route in the main
@@ -250,7 +250,7 @@ func readPolicy() (k policyKernel, err error) {
 			}
 		}
 	}
-	return k, errors.Join(errs...)
+	return k, joinPolicyErrors(errs)
 }
 
 // ourRule accepts only rules of exactly the shape nlRule builds, with our
@@ -355,7 +355,7 @@ func applyPolicy(addRules, delRules []policyRule, addRoutes, delRoutes []policyR
 			}
 		}
 	}
-	return errors.Join(errs...)
+	return joinPolicyErrors(errs)
 }
 
 func nlRule(r policyRule) *netlink.Rule {
