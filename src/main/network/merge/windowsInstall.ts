@@ -733,7 +733,7 @@ export const WINDOWS_REMOVE_ALL_SCRIPT = [
   '$env:PSModulePath="$PSHOME\\Modules"',
   `$d="$env:ProgramW6432\\${WINDOWS_HELPER_FOLDER}"`,
   `Get-ScheduledTask -TaskPath ${WINDOWS_TASK_FOLDER} -TaskName ${WINDOWS_TASK_PREFIX}* -EA 0|Unregister-ScheduledTask -Confirm:0`,
-  `gcim Win32_Process -Filter "Name='lychee-netd.exe'"|?{$_.ExecutablePath -like "$d\\*"}|%{spps $_.ProcessId -Force}`,
+  `Get-CimInstance Win32_Process -Filter "Name='lychee-netd.exe'"|?{$_.ExecutablePath -like "$d\\*"}|%{spps $_.ProcessId -Force}`,
   'sleep 1',
   'rm -LiteralPath $d -Recurse -Force'
 ].join('\n')
