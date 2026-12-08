@@ -27,17 +27,20 @@ func Listen(path string) (*Transport, int, error) {
 	if path != darwinRootSock {
 		return nil, ExitRefused, fmt.Errorf("helper must use %s", darwinRootSock)
 	}
-	if err := os.MkdirAll(darwinRootDir, 0o755); err != nil {
+	// /var is a symlink to private/var, so the chain is checked on the resolved parent,
+	// /private/var/run, before anything is created in it. On stock macOS that directory is
+	// root:daemon 0775 and not sticky, so a process with gid daemon could rename or replace
+	// lychee-netd inside it. RootOnlyRunDir accepts this: only root and the system daemon account
+	// hold gid daemon, and the GUI user (staff, admin) does not.
+	parent, err := filepath.EvalSymlinks(filepath.Dir(darwinRootDir))
+	if err != nil {
 		return nil, ExitRefused, err
 	}
-	for _, d := range []string{darwinRootDir, "/private" + darwinRootDir} {
-		resolved, err := filepath.EvalSymlinks(d)
-		if err != nil {
-			continue
-		}
-		if err := platform.RootOnly(resolved); err != nil {
-			return nil, ExitRefused, err
-		}
+	if err := platform.RootOnlyRunDir(parent); err != nil {
+		return nil, ExitRefused, err
+	}
+	if err := prepareRunDir(darwinRootDir); err != nil {
+		return nil, ExitRefused, err
 	}
 	if err := lstatDir(darwinRootDir, 0, true); err != nil {
 		return nil, ExitRefused, err
@@ -56,6 +59,43 @@ func Listen(path string) (*Transport, int, error) {
 		PeerCheck: unixPeerCheck(authUID, socketPeerCredentials),
 		cleanup:   func() { unlinkIfInode(path, ino) },
 	}, ExitOK, nil
+}
+
+// prepareRunDir creates dir if it is missing and sets it to root:wheel 0755. A new directory takes
+// the group of /private/var/run (daemon), and a restrictive umask can leave it 0700, which the GUI
+// user cannot search to reach the socket. A symlink is refused, the directory is changed through
+// a descriptor opened without following one, and a directory that root does not own is refused
+// rather than taken over.
+func prepareRunDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a symlink", dir)
+	}
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", dir, err)
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("stat %s: %w", dir, err)
+	}
+	if st.Uid != 0 {
+		return fmt.Errorf("%s is not owned by uid 0", dir)
+	}
+	if err := unix.Fchown(fd, 0, 0); err != nil {
+		return fmt.Errorf("chown %s: %w", dir, err)
+	}
+	if err := unix.Fchmod(fd, 0o755); err != nil {
+		return fmt.Errorf("chmod %s: %w", dir, err)
+	}
+	return nil
 }
 
 func socketPeerCredentials(nc net.Conn) (peerCredentials, error) {
