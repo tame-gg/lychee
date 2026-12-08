@@ -1,8 +1,8 @@
 name: E2E nightly
 
-# The whole e2e suite — including the @disk and @chaos tiers the PR job skips — on both
-# platforms, with the race-prone tests repeated so an intermittent failure shows up here
-# rather than in someone's download.
+# The whole e2e suite — including the @disk and @chaos tiers the PR job skips — on Linux,
+# Windows and macOS, with the race-prone tests repeated so an intermittent failure shows up
+# here rather than in someone's download.
 on:
   schedule:
     - cron: '0 3 * * *'
@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -34,11 +34,17 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # e2e/windowsInstall.spec.ts builds native/netd's task XML checker with `go run` on Windows.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/netd/go.mod
+          cache-dependency-path: native/netd/go.sum
+
       - name: Build
         run: npx electron-vite build
 
-      # The @disk tests mount small tmpfs volumes, which needs passwordless sudo (GitHub's
-      # Linux runners have it); elsewhere they skip themselves.
+      # The @disk tests mount small volumes: a RAM disk on macOS, and on Linux a tmpfs, which
+      # needs passwordless sudo (GitHub's Linux runners have it); on Windows they skip themselves.
       # Keep Xvfb alive between Electron launches: resetting when its last client exits can
       # race the next parallel launch and fail before the application starts.
       - name: Full suite (Linux)
@@ -47,8 +53,8 @@ jobs:
         env:
           LYCHEE_E2E_SKIP_BUILD: '1'
 
-      - name: Full suite (Windows)
-        if: runner.os == 'Windows'
+      - name: Full suite (${{ runner.os }})
+        if: runner.os != 'Linux'
         run: npx playwright test
         env:
           LYCHEE_E2E_SKIP_BUILD: '1'
