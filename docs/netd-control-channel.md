@@ -1560,8 +1560,9 @@ have passed.
 Triggered by `quit`, SIGTERM, SIGINT, SIGHUP, the grace timer or the startup timer:
 
 1. Stop accepting connections; refuse new ones.
-2. `tun.Close()`: delete the capture routes, remove the adapter (also a kept macOS utun), stop the
-   scoped-route and weak-host bookkeeping, close the userland stack (5 s bound, as today).
+2. `tun.Close()`: delete the capture routes and, on Linux, the source-address rules and their routes,
+   remove the adapter (also a kept macOS utun), stop the scoped-route and weak-host bookkeeping,
+   close the userland stack (5 s bound, as today).
 3. Unix: unlink the socket if `lstat` still shows a socket with the inode created at startup. Windows:
    close all pipe instances.
 4. Close the session's connection (after the `quit` response has been flushed).
@@ -1626,8 +1627,10 @@ If the helper dies without running 10.4 (kill -9, panic, power loss of the proce
   passed; `src/main/network/merge/windowsInstall.ts` implements the following): before anything else,
   check that the current user can be elevated as themselves: `CheckTokenMembership` for
   `BUILTIN\Administrators` (`S-1-5-32-544`) against the process's linked token (`TokenLinkedToken`, the
-  full token of a filtered administrator). If it fails, stop with "Combining connections system-wide
-  needs an administrator account on this PC" and launch nothing. The helper runs from
+  full token of a filtered administrator). Lychee does the equivalent by reading its own token's
+  groups with `whoami /groups`: a filtered administrator's token lists Administrators as a deny-only
+  group, a standard user's does not list it at all. If it fails, stop with "Combining connections
+  system-wide needs an administrator account on this PC" and launch nothing. The helper runs from
   `%ProgramFiles%\Lychee Network Helper`, which holds `lychee-netd.exe`, `wintun.dll` and
   `wintun-LICENSE.txt`, is owned by Administrators, may be changed only by SYSTEM and Administrators,
   and grants Users read and execute. It lies outside every folder Lychee is installed into, so a Lychee
