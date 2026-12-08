@@ -1,11 +1,11 @@
-# Fake `lychee-netd` (test only)
+# Fake and real `lychee-netd` in the tests
 
-A TypeScript fake of the privileged network helper `lychee-netd serve --control <path>`, speaking the
-control channel of [`docs/netd-control-channel.md`](../../docs/netd-control-channel.md) over a real
-Unix socket or Windows named pipe. It exists so the IPC client
-(`src/main/network/merge/netdClient.ts`) and the controller above it (`mergeController.ts`, plan
-item L-3) can be tested against exact, scripted frames without a Go toolchain, a TUN adapter, or any
-privilege.
+Most of this folder is a TypeScript fake of the privileged network helper
+`lychee-netd serve --control <path>`, speaking the control channel of
+[`docs/netd-control-channel.md`](../../docs/netd-control-channel.md) over a real Unix socket or
+Windows named pipe. It exists so the IPC client (`src/main/network/merge/netdClient.ts`) and the
+controller above it (`mergeController.ts`, plan item L-3) can be tested against exact, scripted
+frames without a Go toolchain, a TUN adapter, or any privilege.
 
 **It is not shipped.** `electron-builder.yml` excludes `e2e/**`; the asar contains none of it. It is
 also **not** the real client — the client is written against this fake, not the other way round.
@@ -24,6 +24,7 @@ the 10 s grace period or the 30 s startup/stall timers. The protocol types live 
 | `testClient.ts`  | `TestClient` — a dumb raw client: send bytes, read lines with a timeout, `expectEof()`                             |
 | `fakeLaunch.ts`  | `fakeNetdLaunch({ outcome })` — simulates launch exit codes (2.7) and the Windows pipe dead ends (2.4, 10.6)       |
 | `harness.ts`     | a Playwright `test` fixture (`netd`) that wires a clock, control path, and teardown together                       |
+| `realHelper.ts`  | not part of the fake: tools for `e2e/netdReal.spec.ts`, which runs the real helper (see the last section)          |
 
 ## Starting the fake in a test
 
@@ -131,5 +132,62 @@ to the fake listening there instead of launching a helper (the knob is ignored b
 like every other `testKnobs` entry). The fake must report the app's own `package.json` version as
 `helperVersion`, or the app refuses it as out of date.
 
+The app launched by `e2e/fixtures.ts` also gets `LYCHEE_E2E_TAILSCALE_STATUS=none`, so the suite
+never reads the Tailscale of the machine it runs on: Lychee refuses to combine while a Tailscale exit
+node is in use. Set it to the path of a recorded `tailscale status --json` instead to test that
+check; any other value but `none` is read as such a path (`src/main/testKnobs.ts`).
+
 Spec-ambiguity decisions are written up in `notes/fakenetd-ambiguities.md`, kept outside the repo
 under the `s1/` work root (sibling of this checkout), alongside this task's planning notes.
+
+## The real helper: `e2e/netdReal.spec.ts`
+
+`e2e/netdReal.spec.ts` runs the real `lychee-netd` the way the app does: Lychee's own
+`NativeLauncher` starts it, and `MergeController` drives it through `NetdClient`. The tests read the
+TUN adapter, its routes and the helper's processes from the operating system. `realHelper.ts` holds
+what they share: building the helper, running commands with and without `sudo`, finding helper
+processes, reading routes, the TUN and the Linux policy rules, running downloads, and a `Lab` that
+gives each test a controller with its settings in memory, a recording of what it pushes to the
+window, and a log that is attached to the test's results. Nothing in it speaks the control protocol
+itself.
+
+The spec changes the machine's routing and runs commands as root, so it is skipped unless
+`LYCHEE_E2E_REAL_NETD=1` is set. Before it starts anything it checks that:
+
+- it runs as a normal user, not as root;
+- `sudo -n true` succeeds, so sudo needs no password even without a terminal (on a Mac a cached
+  password is not enough; add a temporary `NOPASSWD` rule);
+- the tools it uses are installed: `curl`, `pgrep` and `ps`, plus `ip` on Linux (and `setcap` for
+  the capability test) or `netstat` and `ifconfig` on macOS;
+- no `lychee-netd` is running;
+- on macOS, `/Library/PrivilegedHelperTools/gg.tame.lychee.netd` and `/etc/sudoers.d/lychee-netd`
+  do not exist, because the tests install and remove both and must not replace a real setup.
+
+Only once the machine passed these checks does the spec clean up after itself, so it never removes a
+helper it did not start. It builds the helper for this machine with
+`node scripts/build-netd.mjs --target <os>-<arch>`, so Go must be on `PATH`, and it downloads from
+the internet.
+
+| Variable                        | Effect                                                                                                   |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `LYCHEE_E2E_REAL_NETD=1`        | runs the spec; without it every test is skipped                                                          |
+| `LYCHEE_E2E_SKIP_BUILD=1`       | reuses `build/netd/<os>-<arch>/lychee-netd` if it reports Lychee's version, and skips the Electron build |
+| `LYCHEE_E2E_REAL_NETD_UPLINKS`  | the number of usable uplinks a run must find (default 1); `2` fails a machine with only one              |
+| `LYCHEE_E2E_APPIMAGE=<path>`    | adds the AppImage test on Linux, against that built AppImage                                             |
+| `LYCHEE_E2E_DOWNLOAD_URL=<url>` | the large file the traffic checks download (default: 20 MB from speed.cloudflare.com)                    |
+
+```bash
+LYCHEE_E2E_REAL_NETD=1 npx playwright test e2e/netdReal.spec.ts
+LYCHEE_E2E_REAL_NETD=1 LYCHEE_E2E_REAL_NETD_UPLINKS=2 npx playwright test e2e/netdReal.spec.ts
+```
+
+On Linux, `pkexec` is replaced by a shim that runs the helper through `sudo` with `PKEXEC_UID` set,
+as `pkexec` would, and `XDG_RUNTIME_DIR` points at a private temporary folder. The tests cover the
+`pkexec` launch, `kill -9` followed by Repair network, capability mode (a `setcap` copy like the one
+the deb and rpm install), the AppImage's copy staged outside its FUSE mount, and a second controller
+that reattaches to the helper the first one left running. On macOS the one-time setup runs through
+`sudo` instead of the administrator prompt; the tests cover the setup, the `sudo -n` launch, a setup
+started by the switch, reattaching, and the removal. The first test on each system also checks that
+merging carries traffic: with two or more usable uplinks autopause must arm and every uplink must
+take new flows during parallel downloads; with one (a CI runner) autopause must hold, and the test
+notes that the two-uplink check did not run.
