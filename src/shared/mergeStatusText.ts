@@ -1,4 +1,4 @@
-import { TAILSCALE_EXIT_NODE_MESSAGE } from './mergeMessages'
+import { SELF_CONFLICT_MESSAGE, TAILSCALE_EXIT_NODE_MESSAGE } from './mergeMessages'
 import type { MergeState, MergeStatus } from './types'
 
 // What each combining status is called and what the user can do about it, for the Network page,
@@ -79,6 +79,14 @@ export const ONE_CONNECTION_TEXT: MergeStatusText = {
   hint: 'Only one connection works right now; traffic spreads out once a second one is online.'
 }
 
+/** 'another_tool' when the other tool is Lychee's own helper from the last session, still
+ * stopping. The controller leaves the switch on for it, so starting again is all it takes. */
+export const LAST_HELPER_TEXT: MergeStatusText = {
+  label: 'Last helper still stopping',
+  tone: 'attention',
+  hint: 'Lychee’s network helper from the last session is still stopping. Use Restart helper in a few seconds to try again.'
+}
+
 // On a Mac the setup step installs the helper, and the page has a button for it.
 const MAC_SETUP_HINTS: Partial<Record<MergeStatus, string>> = {
   not_installed:
@@ -89,8 +97,15 @@ const MAC_SETUP_HINTS: Partial<Record<MergeStatus, string>> = {
 
 const STARTING_PROMPT_HINT = 'Your computer may ask for an administrator’s password.'
 
-// The Restart helper button is offered only while combining is switched on.
-const STOPPED_SWITCHED_OFF_HINT = 'Switch Combine connections on to start it again.'
+// The Restart helper button is offered only while combining is switched on. With it off, the
+// switch is what starts the helper again.
+const SWITCHED_OFF_HINTS = new Map<MergeStatusText, string>([
+  [MERGE_STATUS_TEXT.stopped, 'Switch Combine connections on to start it again.'],
+  [
+    LAST_HELPER_TEXT,
+    'Lychee’s network helper from the last session is still stopping. Switch Combine connections on in a few seconds to try again.'
+  ]
+])
 
 // The controller's STOPPED_MESSAGE, on its own or followed by why the helper ended. The label
 // already says that it stopped, so only the reason is worth repeating.
@@ -116,6 +131,12 @@ function onOneConnection(state: MergeStatusFacts): boolean {
   return state.autopause?.status === 'held' || (state.totals?.adapters_usable ?? 2) < 2
 }
 
+/** The launch failed because Lychee's own helper from the last session still holds its lock: no
+ * other tool is involved, and starting again in a moment works. */
+export function lastHelperStopping(state: Pick<MergeState, 'status' | 'message'>): boolean {
+  return state.status === 'another_tool' && state.message === SELF_CONFLICT_MESSAGE
+}
+
 function sentence(text: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1)
 }
@@ -130,7 +151,9 @@ function same(a: string, b: string | null): boolean {
 export function mergeStatusView(state: MergeStatusFacts, platform?: string): MergeStatusView {
   const entry = onOneConnection(state)
     ? ONE_CONNECTION_TEXT
-    : (MERGE_STATUS_TEXT[state.status] ?? MERGE_STATUS_TEXT.unavailable)
+    : lastHelperStopping(state)
+      ? LAST_HELPER_TEXT
+      : (MERGE_STATUS_TEXT[state.status] ?? MERGE_STATUS_TEXT.unavailable)
   const message = state.message?.trim() || null
   if (state.status === 'error') {
     return { ...entry, label: message ? `Error: ${message}` : 'Error', hint: null, detail: null }
@@ -141,9 +164,10 @@ export function mergeStatusView(state: MergeStatusFacts, platform?: string): Mer
   }
   const hint =
     (platform === 'darwin' && MAC_SETUP_HINTS[state.status]) ||
-    (state.status === 'stopped' && state.settings?.enabled === false
-      ? STOPPED_SWITCHED_OFF_HINT
-      : entry.hint)
+    (state.settings?.enabled === false && SWITCHED_OFF_HINTS.get(entry)) ||
+    entry.hint
+  // The hint already says what the controller reported.
+  if (entry === LAST_HELPER_TEXT) return { ...entry, hint, detail: null }
   const reported = message?.replace(STOPPED_PREFIX, '').trim() || null
   // With no remedy of its own, the status's hint is what the controller reported.
   if (!hint) return { ...entry, hint: reported && sentence(reported), detail: null }

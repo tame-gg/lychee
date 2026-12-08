@@ -1,3 +1,4 @@
+import { lastHelperStopping } from '@shared/mergeStatusText'
 import { MERGE_HISTORY_SECONDS } from '@shared/types'
 import { AlertTriangle, ChevronLeft } from 'lucide-react'
 import { useEffect, useState } from 'react'
@@ -141,8 +142,13 @@ export function NetworkScreen(): React.JSX.Element {
   const error = repair.error ?? setup.error ?? mergeError
   // Only macOS installs the helper in a separate step, which these buttons run.
   const separateSetup = window.lychee.platform === 'darwin'
+  // A helper that stopped, could not be reached, or was held up by the last session's: with the
+  // switch still on, starting it again is all there is to do.
   const restartable =
-    merging.settings.enabled && (merging.status === 'stopped' || merging.status === 'unavailable')
+    merging.settings.enabled &&
+    (merging.status === 'stopped' ||
+      merging.status === 'unavailable' ||
+      lastHelperStopping(merging))
   // Each asks for an administrator password, and a removal must not race a setup.
   const helperBusy = setup.busy || removal.busy
   const setupLabel = !separateSetup

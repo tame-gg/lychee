@@ -3,9 +3,15 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { mergeTests, test as unit, type Page } from '@playwright/test'
 import { mergeTrayLabel } from '../src/main/network/merge/mergeLife'
-import { TAILSCALE_EXIT_NODE_MESSAGE } from '../src/shared/mergeMessages'
+import { SELF_CONFLICT_MESSAGE, TAILSCALE_EXIT_NODE_MESSAGE } from '../src/shared/mergeMessages'
 import { mergeStatusView } from '../src/shared/mergeStatusText'
-import type { HttpDownloadUpdate, MergeAdapter, MergeState, MergeTotals } from '../src/shared/types'
+import type {
+  HttpDownloadUpdate,
+  MergeAdapter,
+  MergeSettings,
+  MergeState,
+  MergeTotals
+} from '../src/shared/types'
 import { test, expect } from './fixtures'
 import type { Sampler } from './netd/fakeNetd'
 import { test as netdTest } from './netd/harness'
@@ -118,6 +124,35 @@ unit.describe('status text', () => {
     expect(
       mergeStatusView({ status: 'exit_node', message: TAILSCALE_EXIT_NODE_MESSAGE })
     ).toMatchObject({ hint: TAILSCALE_EXIT_NODE_MESSAGE, detail: null })
+    // The other tool is Lychee's own helper from the last session: nothing to quit or uninstall,
+    // and the switch is still on.
+    const settings: MergeSettings = {
+      enabled: true,
+      ipv6: 'auto',
+      autoPause: true,
+      excluded: [],
+      weights: {}
+    }
+    expect(
+      mergeStatusView(
+        { status: 'another_tool', message: SELF_CONFLICT_MESSAGE, settings },
+        'darwin'
+      )
+    ).toEqual({
+      label: 'Last helper still stopping',
+      tone: 'attention',
+      hint: 'Lychee’s network helper from the last session is still stopping. Use Restart helper in a few seconds to try again.',
+      detail: null
+    })
+    expect(
+      mergeStatusView({
+        status: 'another_tool',
+        message: SELF_CONFLICT_MESSAGE,
+        settings: { ...settings, enabled: false }
+      }).hint
+    ).toBe(
+      'Lychee’s network helper from the last session is still stopping. Switch Combine connections on in a few seconds to try again.'
+    )
     // With no remedy of its own, the message is the hint.
     expect(
       mergeStatusView({ status: 'unavailable', message: 'could not connect: ECONNREFUSED' })
@@ -165,6 +200,9 @@ unit.describe('status text', () => {
       ({ status, message, totals: null, autopause: null, adapters: [] }) as unknown as MergeState
     expect(mergeTrayLabel(state('needs_permission', 'declined'))).toBe('Needs permission')
     expect(mergeTrayLabel(state('stopped', 'Helper stopped unexpectedly'))).toBe('Helper stopped')
+    expect(mergeTrayLabel(state('another_tool', SELF_CONFLICT_MESSAGE))).toBe(
+      'Last helper still stopping'
+    )
     expect(mergeTrayLabel(state('error', 'route 0.0.0.0/1: file exists'))).toBe(
       'Error: route 0.0.0.0/1: file exists'
     )
@@ -460,6 +498,39 @@ helperTest(
     netd.clock.advance(1000)
     await expect(en0).toContainText('390.6 KB/s')
     await expect(en0.getByRole('cell', { name: 'Combining', exact: true })).toHaveCount(1)
+  }
+)
+
+helperTest(
+  'when the last session’s helper is still stopping, Restart helper tries again',
+  async ({ lychee, netd }) => {
+    await netd.start({ helperVersion: version })
+    const page = lychee.page
+    await openNetworkPage(page)
+    await expect(statusWord(page)).toHaveText('Off')
+    // The connect-only launcher never meets that helper, so the window gets the state the
+    // controller is left in once it has waited for it: the switch still on, and the other tool
+    // Lychee's own helper. The same seq lets the controller's next state replace it.
+    const current = (await lychee.api.mergeState()) as MergeState
+    const held: MergeState = {
+      ...current,
+      status: 'another_tool',
+      message: SELF_CONFLICT_MESSAGE,
+      settings: { ...current.settings, enabled: true }
+    }
+    await lychee.evaluateMain(({ BrowserWindow }, state) => {
+      BrowserWindow.getAllWindows()[0]?.webContents.send('merge:state-changed', state)
+    }, held)
+    await expect(statusWord(page)).toHaveText('Last helper still stopping')
+    const alert = page.getByRole('alert')
+    await expect(alert).toContainText(
+      'Lychee’s network helper from the last session is still stopping. Use Restart helper in a few seconds to try again.'
+    )
+    await expect(alert).not.toContainText('uninstall')
+    await expect(page.getByRole('switch', { name: 'Combine connections' })).toBeChecked()
+
+    await alert.getByRole('button', { name: 'Restart helper' }).click()
+    await expect(statusWord(page)).toHaveText('Merging')
   }
 )
 

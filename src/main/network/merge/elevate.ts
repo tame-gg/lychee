@@ -13,6 +13,7 @@ import { userInfo } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
+import { SELF_CONFLICT_MESSAGE } from '../../../shared/mergeMessages'
 import type { MergeStatus } from '../../../shared/types'
 import { needsStaging, stageHelper } from './linuxStage'
 import {
@@ -28,6 +29,7 @@ import {
 import { pipeServerIdentity, systemTool, windowsIdentity } from './windowsPipe'
 
 export { MAC_CONTROL, MAC_HELPER, MAC_HELPER_DIR } from './macInstall'
+export { SELF_CONFLICT_MESSAGE }
 
 const execFileAsync = promisify(execFile)
 
@@ -121,8 +123,6 @@ export interface HelperLocation {
 export const ADMIN_ACCOUNT_MESSAGE =
   'Combining connections system-wide needs an administrator account on this PC'
 export const ANOTHER_TOOL_MESSAGE = 'another connection-merging tool is running'
-export const SELF_CONFLICT_MESSAGE =
-  'the network helper from the last Lychee session is still stopping'
 export const WINDOWS_UNSUPPORTED_MESSAGE = 'combining connections is not available on Windows yet'
 export const PERMISSION_MESSAGE = 'permission to start the network helper was not given'
 export const LINUX_SYSTEM_HELPER = '/usr/lib/lychee/lychee-netd'
