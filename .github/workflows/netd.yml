@@ -156,13 +156,17 @@ jobs:
           LYCHEE_E2E_REAL_NETD: '1'
           LYCHEE_E2E_SKIP_BUILD: '1'
 
-      # Each test attaches the controller and launcher log.
-      - name: Upload test results
+      # Each test attaches the controller and launcher log, which Playwright keeps in the HTML report
+      # (on when CI is set, in playwright.config.ts) and not in test-results/. test-results/ holds
+      # only what a test writes there itself.
+      - name: Upload the test report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: netd-real-macos
-          path: test-results
+          path: |
+            playwright-report
+            test-results
           retention-days: 14
           if-no-files-found: ignore
 
@@ -209,11 +213,14 @@ jobs:
           LYCHEE_E2E_REAL_NETD: '1'
           LYCHEE_E2E_SKIP_BUILD: '1'
 
-      - name: Upload test results
+      # The HTML report, with each test's log, as on macOS.
+      - name: Upload the test report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: netd-real-linux
-          path: test-results
+          path: |
+            playwright-report
+            test-results
           retention-days: 14
           if-no-files-found: ignore
