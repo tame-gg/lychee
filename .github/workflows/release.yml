@@ -2,6 +2,8 @@ name: Release
 
 # Pushing a version tag (git tag v0.1.0 && git push origin v0.1.0) builds every OS
 # and leaves a draft GitHub Release. Apps only see it once the draft is published.
+# A build that fails leaves the draft without its files and titled as incomplete; re-running that
+# build adds them to the same draft.
 #
 # Run by hand (gh workflow run release.yml --ref <branch>) it's a dry run: the same builds, signed
 # the same way, and no release.
@@ -174,9 +176,11 @@ jobs:
   # The app's updater reads a single latest-mac.yml for both Macs, and finds no update for an Intel
   # Mac in a file that lists only arm64 builds. This joins the two Mac builds' files as one build of
   # both architectures writes it: the zips first, x64 before arm64, and the top-level path and
-  # sha512 (read only by very old updaters) from the x64 zip. It runs on dry runs too.
+  # sha512 (read only by very old updaters) from the x64 zip. It runs on dry runs too, and when a
+  # Windows or Linux build failed: only the two Mac builds matter to it.
   mac-update-info:
     name: Merge the macOS update info
+    if: ${{ !cancelled() }}
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -192,7 +196,7 @@ jobs:
           arm64=parts/latest-mac-arm64/latest-mac.yml
           for part in "$x64" "$arm64"; do
             if [ ! -f "$part" ]; then
-              echo "::error::$part is missing"
+              echo "::error::$part is missing: that Mac build did not finish"
               exit 1
             fi
           done
@@ -219,11 +223,17 @@ jobs:
           path: latest-mac.yml
           if-no-files-found: error
 
+  # Drafts the release from whichever builds finished, so one OS whose runner never starts (macOS,
+  # for v0.1.3) holds up no other. Until every build and the merged macOS update info are in it,
+  # the draft's title says it is incomplete. Re-running a failed build re-runs this job too, and it
+  # adds what that build made to the same draft. Published without some OS's latest*.yml, a release
+  # leaves that OS's apps on the version they have: cdn-publish.yml uploads only the files the
+  # release has.
   release:
-    if: github.event_name == 'push'
+    if: ${{ !cancelled() && github.event_name == 'push' }}
     needs: [build, mac-update-info]
     runs-on: ubuntu-latest
-    # Only this job writes: it creates the draft release.
+    # Only this job writes: it creates the draft release, or adds to it.
     permissions:
       contents: write
     steps:
@@ -235,21 +245,50 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - uses: actions/download-artifact@v4
+      - name: Download the merged macOS update info
+        if: needs.mac-update-info.result == 'success'
+        uses: actions/download-artifact@v4
         with:
           name: latest-mac
           path: dist
 
-      - name: Create a draft release
+      - name: Create the draft release, or add to it
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          COMPLETE: ${{ needs.build.result == 'success' && needs.mac-update-info.result == 'success' }}
         run: |
+          # With no build at all dist/ is never made, and release-notes.mjs says there is nothing to
+          # release.
+          mkdir -p dist
           node scripts/release-notes.mjs "$TAG" > "$RUNNER_TEMP/notes.md"
           node scripts/release-notes.mjs "$TAG" --files > "$RUNNER_TEMP/files.txt"
-          # -rc/-beta/-alpha tags become pre-releases, which cdn-publish.yml skips; testers get them
-          # from GitHub. Plain vX.Y.Z stays a normal release.
-          pre=()
-          case "$TAG" in *-rc*|*-beta*|*-alpha*) pre=(--prerelease) ;; esac
-          xargs -d '\n' gh release create "$TAG" --draft "${pre[@]}" --title "$TAG" \
-            --notes-file "$RUNNER_TEMP/notes.md" < "$RUNNER_TEMP/files.txt"
+          title=$TAG
+          if [ "$COMPLETE" != true ]; then
+            title="$TAG (incomplete)"
+            echo "::warning::The $TAG draft has nothing from the jobs that failed. Re-run them to add it."
+          fi
+          # Every release for this tag, from the full list: GitHub's lookup by tag skips drafts.
+          found=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -r --arg tag "$TAG" '.[] | select(.tag_name == $tag) | if .draft then "draft" else "published" end')
+          case "$found" in
+            '')
+              # -rc/-beta/-alpha tags become pre-releases, which cdn-publish.yml skips; testers get
+              # them from GitHub. Plain vX.Y.Z stays a normal release.
+              pre=()
+              case "$TAG" in *-rc*|*-beta*|*-alpha*) pre=(--prerelease) ;; esac
+              xargs -d '\n' gh release create "$TAG" --draft "${pre[@]}" --title "$title" \
+                --notes-file "$RUNNER_TEMP/notes.md" < "$RUNNER_TEMP/files.txt"
+              ;;
+            draft)
+              # A re-run after a failed build: --clobber replaces the files the draft already has,
+              # and the rest are added.
+              xargs -d '\n' gh release upload "$TAG" --clobber < "$RUNNER_TEMP/files.txt"
+              gh release edit "$TAG" --title "$title" --notes-file "$RUNNER_TEMP/notes.md"
+              ;;
+            *)
+              echo "::error::$TAG already has a published release, or more than one release. Add the files to it by hand."
+              exit 1
+              ;;
+          esac
