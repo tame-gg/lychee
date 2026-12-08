@@ -320,10 +320,16 @@ test.describe('commands and state machine (12.4)', () => {
     const { fake, client } = await netd.session()
     await client.request({ id: 2, cmd: 'subscribe' })
     await client.readLines(2)
-    netd.clock.advance(60000)
-    const frames = await client.readLines(60)
-    for (const f of frames)
-      expect(JSON.parse(f)).toMatchObject({ event: 'stats', data: { state: 'off' } })
+    // One interval at a time, read as it comes: a 60 s jump writes all 60 frames at once, and the
+    // ones past the socket's buffer are dropped as a stalled client's would be (section 8.5).
+    for (let tick = 0; tick < 60; tick++) {
+      netd.clock.advance(1000)
+      const [frame] = await client.readLines(1)
+      expect(JSON.parse(frame)).toMatchObject({
+        event: 'stats',
+        data: { state: 'off', dropped: 0 }
+      })
+    }
     expect(fake.autoResume()).toBe(false)
     expect(fake.view.state).toBe('off')
   })

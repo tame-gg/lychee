@@ -1,3 +1,4 @@
+import { lstat } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { limitExcludeReason, type NetworkLimitFact } from '../../../shared/mergeLimits'
 import { TAILSCALE_EXIT_NODE_MESSAGE } from '../../../shared/mergeMessages'
@@ -16,7 +17,19 @@ import {
   type MergeStatus
 } from '../../../shared/types'
 import { detectTailscaleExitNode } from './tailscaleExitNode'
-import { ADMIN_ACCOUNT_MESSAGE, exitStatus, type HelperProcess, type Launcher } from './elevate'
+import {
+  ADMIN_ACCOUNT_MESSAGE,
+  adoptedHelper,
+  exitStatus,
+  type ExistingHelper,
+  type FailedLaunch,
+  type HelperProcess,
+  type InstallResult,
+  type LaunchedHelper,
+  type LaunchResult,
+  type Launcher,
+  type RemoveResult
+} from './elevate'
 import { ConnectionClosedError, NetdClient, NetdError, type SocketFactory } from './netdClient'
 import {
   DEFAULT_LIMITS,
@@ -28,6 +41,7 @@ import {
   type StatsData,
   type StatusResult
 } from './protocol'
+import { ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, WindowsError } from './windowsPipe'
 
 export interface MergeSettingsStore {
   load(): Promise<MergeSettings>
@@ -85,10 +99,87 @@ type Established =
   | { kind: 'retry'; message: string }
   | { kind: 'fatal' }
 
+// A connection whose hello has already completed.
+interface Attached {
+  client: NetdClient
+  hello: HelloResult
+}
+
+// What is at a control path when no helper could be reattached there, from least to most alive:
+// nothing, a socket file nobody accepts on, or something that accepted the connection.
+type Seen = 'gone' | 'refused' | 'listening'
+const SEEN_ORDER: readonly Seen[] = ['gone', 'refused', 'listening']
+
+type Adoption =
+  | ({ kind: 'adopted' } & Attached)
+  | { kind: 'none'; seen: Seen }
+  // Reported as is, with no launch: another client holds the helper's session, or the helper is
+  // of another version and the launcher cannot start one of its own.
+  | { kind: 'refused'; failure: FailedLaunch }
+
+// Why a session is opened. Repair needs no switch. A start for combining stops before its next
+// launch or prompt once the switch goes off, and only one the user has just asked for may run the
+// setup step.
+type Intent = 'repair' | 'merge' | 'merge_interactive'
+
 const STATS_INTERVAL_MS = 1000
+const ADOPT_CONNECT_MS = 1000
+// How much longer than its grace period a helper from the last session gets to stop by itself.
+const SELF_CONFLICT_EXTRA_MS = 2000
+
+// Combining cannot start until the user does something: answer the prompt, use an administrator
+// account, quit the other tool. Another tool that is the last session's helper is not one of these.
+const USER_MUST_ACT: ReadonlySet<MergeStatus> = new Set<MergeStatus>([
+  'needs_permission',
+  'needs_admin',
+  'unsupported',
+  'another_tool'
+])
+// Launch failures the setup step (or the update of an installed helper) can fix.
+const NEEDS_SETUP: ReadonlySet<MergeStatus> = new Set<MergeStatus>(['not_installed', 'out_of_date'])
+// A launched process that ends with one of these while the session is up was only a wrapper: its
+// helper lost the lock to the one Lychee is talking to (4), or the prompt was cancelled.
+const WRAPPER_EXITS: ReadonlySet<number> = new Set([4, -128, 126, 1223])
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function failed(status: FailedLaunch['status'], message: string): FailedLaunch {
+  return { kind: 'failed', status, message }
+}
+
+function outOfDate(helperVersion: string, version: string): string {
+  return `the network helper is version ${helperVersion}, Lychee is ${version}`
+}
+
+// The pipe exists but has no free instance yet, or was between instances (spec 2.4): try again.
+function pipeNotReady(error: unknown): boolean {
+  return (
+    error instanceof WindowsError &&
+    (error.code === ERROR_PIPE_BUSY || error.code === ERROR_FILE_NOT_FOUND)
+  )
+}
+
+function processGone(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH'
+  }
+}
+
+async function socketGone(path: string): Promise<boolean> {
+  // A named pipe cannot be looked at without opening it, which would take one of its instances.
+  if (path.startsWith('\\\\')) return false
+  try {
+    await lstat(path)
+    return false
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+  }
 }
 
 export class MergeController {
@@ -101,6 +192,10 @@ export class MergeController {
   private message: string | null = null
   private commandFailure: CommandFailure | null = null
   private helper: HelperProcess | null = null
+  // The process this controller launched, as opposed to a helper it reattached to.
+  private launched: HelperProcess | null = null
+  // The status is another_tool because of the helper's own lock (the last session's helper).
+  private selfConflict = false
   private controlPath: string | null = null
   private verify: (() => Promise<void>) | null = null
   private client: NetdClient | null = null
@@ -116,6 +211,10 @@ export class MergeController {
   private pushTimer: NodeJS.Timeout | null = null
   private lastPushAt = 0
   private gate: Promise<NetdClient | null> | null = null
+  // The running gate may run the setup step, because the user asked for combining.
+  private gateInteractive = false
+  // The helper is being stopped and removed; a start waits for that.
+  private removal: Promise<void> | null = null
   private pendingOn = 0
   private refreshing = false
   private sessionReady = false
@@ -143,7 +242,8 @@ export class MergeController {
       return
     }
     this.pushSoon(true)
-    if (this.settings.enabled) await this.enable()
+    // Never the setup step: its administrator prompt waits until the user turns combining on.
+    if (this.settings.enabled) await this.enable('merge')
   }
 
   state(): MergeState {
@@ -209,7 +309,7 @@ export class MergeController {
     }
     this.log('merging enabled')
     await this.saveSettings({ ...this.settings, enabled: true })
-    await this.enable()
+    await this.enable('merge_interactive')
   }
 
   async setOptions(patch: MergeOptionsPatch): Promise<void> {
@@ -272,6 +372,93 @@ export class MergeController {
     }
   }
 
+  // Runs the launcher's setup step: on macOS the one-time install of the helper, or its update
+  // after a Lychee update changed it. That asks for an administrator password. Combining then
+  // starts if the switch is on. A failure is reported through the status, as for a launch. While
+  // a helper is in session, the switch and the status stay as they are and a failure is logged.
+  async installHelper(): Promise<void> {
+    if (this.shuttingDown) return
+    if (!this.options.launcher.install) throw new Error('The network helper needs no setup here')
+    // A helper already in session keeps running through the setup, and its status stays shown.
+    if (!this.session()) {
+      this.commandFailure = null
+      this.setStatus('starting', null)
+    }
+    const installed = await this.setUpHelper()
+    if (this.shuttingDown) return
+    if (this.session()) {
+      // The running helper is not affected either way, so neither the switch nor the status
+      // changes for a setup that failed or was cancelled.
+      if (installed.kind === 'failed') {
+        this.log(`the network helper was not set up: ${installed.message}`)
+      }
+      this.refreshStatus()
+      return
+    }
+    if (installed.kind === 'failed') {
+      this.fail(installed)
+      if (USER_MUST_ACT.has(installed.status)) await this.switchOff(installed.status)
+      return
+    }
+    if (!this.settings.enabled) {
+      if (this.exitNodeBlocked) this.refreshStatus()
+      else this.setStatus('off', null)
+      return
+    }
+    if (await this.exitNodeActive()) {
+      this.log('merging refused: tailscale exit node')
+      await this.blockForExitNode()
+      return
+    }
+    // The setup has just run, so the start that follows does not offer it a second time.
+    await this.enable('merge')
+  }
+
+  // Stops the helper and removes what the setup step installed. Combining is switched off, since
+  // it cannot start without the helper. Throws when the removal fails.
+  async removeHelper(): Promise<void> {
+    const uninstall = this.options.launcher.uninstall
+    if (this.shuttingDown) return
+    if (!uninstall) throw new Error('The network helper is not installed separately here')
+    // A second request while one runs gets its outcome, not a second prompt.
+    if (this.removal) return this.removal
+    this.log('removing the network helper')
+    this.exitNodeBlocked = false
+    this.commandFailure = null
+    await this.saveSettings({ ...this.settings, enabled: false })
+    // A start or a reconnect in progress settles first. With the switch off, a start stops before
+    // its next launch or prompt.
+    while (this.gate) await this.gate.catch(() => null)
+    const removal = this.stopAndRemove(() => uninstall.call(this.options.launcher))
+    // A start asked for from here on waits for the removal, and then finds the helper gone.
+    this.removal = removal
+    try {
+      await removal
+    } finally {
+      if (this.removal === removal) this.removal = null
+    }
+  }
+
+  private async stopAndRemove(uninstall: () => Promise<RemoveResult>): Promise<void> {
+    // Detached before quit, as in shutdown(): a quit that is not acknowledged closes the
+    // connection as if it were lost, and nothing may reconnect to the helper being removed.
+    const client = this.client
+    this.client = null
+    this.hello = null
+    this.reapplying.clear()
+    await this.stopHelper(client, this.helper)
+    this.helper = null
+    this.launched = null
+    this.showIdle('off', null)
+    let removed: RemoveResult
+    try {
+      removed = await uninstall()
+    } catch (error) {
+      throw new Error(`the network helper could not be removed: ${describe(error)}`)
+    }
+    if (removed.kind === 'failed') throw new Error(removed.message)
+  }
+
   async syncLimitedNetworks(facts: Record<string, NetworkLimitFact>): Promise<void> {
     if (this.shuttingDown) return
     const previous = this.limited
@@ -318,6 +505,14 @@ export class MergeController {
     }
   }
 
+  // The saved choice goes off, so the switch reads off and the next app start neither launches
+  // nor prompts. The status word stays to say why.
+  private async switchOff(reason: string): Promise<void> {
+    if (this.shuttingDown || !this.settings.enabled) return
+    this.log(`merging switched off: ${reason}`)
+    await this.saveSettings({ ...this.settings, enabled: false })
+  }
+
   private async blockForExitNode(): Promise<void> {
     this.exitNodeBlocked = true
     this.commandFailure = null
@@ -340,8 +535,11 @@ export class MergeController {
       this.pushTimer = null
     }
     const client = this.client
-    const helper = this.helper
     this.client = null
+    await this.stopHelper(client, this.helper)
+  }
+
+  private async stopHelper(client: NetdClient | null, helper: HelperProcess | null): Promise<void> {
     if (!client || client.closed) {
       this.log('quit: no session')
     } else {
@@ -349,7 +547,9 @@ export class MergeController {
       const acknowledged = await client.quit(this.timing.quitTimeoutMs)
       this.log(acknowledged ? 'quit: acknowledged' : 'quit: no acknowledgement')
     }
-    if (helper && !helper.exit) {
+    // A helper this controller reattached to stops only through quit (spec 10.6), or by itself
+    // once its grace period runs out.
+    if (helper && helper === this.launched && !helper.exit) {
       const exit = await Promise.race([
         helper.exited,
         sleep(Math.min(200, this.timing.quitTimeoutMs)).then(() => null)
@@ -367,15 +567,20 @@ export class MergeController {
     return this.client?.hello && !this.client.closed ? this.client : null
   }
 
-  private async enable(): Promise<void> {
+  private async enable(intent: Exclude<Intent, 'repair'>): Promise<void> {
     this.commandFailure = null
     this.pendingOn++
+    let client: NetdClient | null = null
     try {
-      const client = await this.ensureSession()
+      client = await this.ensureSession(intent)
       if (client && this.settings.enabled && !this.shuttingDown) await this.turnOn(client)
     } finally {
       this.pendingOn--
       this.refreshStatus()
+    }
+    // The helper from the last session holds the lock only until its grace period runs out.
+    if (!client && USER_MUST_ACT.has(this.status) && !this.selfConflict) {
+      await this.switchOff(this.status)
     }
   }
 
@@ -383,7 +588,14 @@ export class MergeController {
     this.commandFailure = null
     const client = this.session()
     if (!client) {
-      if (!this.gate) this.setStatus('off', null)
+      // A start in progress stops before its next launch or prompt and then reads off; a
+      // reconnect that succeeds sends off.
+      if (!this.gate) {
+        this.showIdle('off', null)
+      } else {
+        this.dropLiveState()
+        this.pushSoon(true)
+      }
       return
     }
     try {
@@ -398,58 +610,295 @@ export class MergeController {
     try {
       await client.request('on')
     } catch (error) {
-      this.commandFailed(error, 'on')
+      if (this.commandFailed(error, 'on')) await this.switchOff(`on failed: ${describe(error)}`)
     }
   }
 
-  private ensureSession(): Promise<NetdClient | null> {
+  private ensureSession(intent: Intent = 'repair'): Promise<NetdClient | null> {
     const current = this.session()
     if (current) return Promise.resolve(current)
-    if (!this.gate) {
-      const gate: Promise<NetdClient | null> = this.openSession().finally(() => {
-        if (this.gate === gate) this.gate = null
-      })
-      this.gate = gate
-    }
-    return this.gate
+    const interactive = intent === 'merge_interactive'
+    const running = this.gate
+    if (running && (this.gateInteractive || !interactive)) return running
+    // A start that may not run the setup step is in progress. If it ends wanting the setup, run
+    // that now: the user has just asked for combining.
+    const opened = running
+      ? running
+          .catch(() => null)
+          .then(
+            (client) =>
+              client ??
+              this.session() ??
+              (NEEDS_SETUP.has(this.status) ? this.openSession(intent) : null)
+          )
+      : this.openSession(intent)
+    const gate: Promise<NetdClient | null> = opened.finally(() => {
+      if (this.gate === gate) this.gate = null
+    })
+    this.gate = gate
+    this.gateInteractive = interactive
+    return gate
   }
 
-  private async openSession(): Promise<NetdClient | null> {
+  private async openSession(intent: Intent): Promise<NetdClient | null> {
+    while (this.removal) await this.removal.catch(() => undefined)
     if (this.shuttingDown) return null
     this.setStatus('starting', null)
-    let helper = this.helper
-    if (!helper || helper.exit) {
-      let result
-      try {
-        result = await this.options.launcher.launch()
-      } catch (error) {
-        this.setStatus('unavailable', `the network helper could not be started: ${describe(error)}`)
-        return null
-      }
-      if (result.kind === 'failed') {
-        this.setStatus(result.status, result.message)
-        return null
-      }
-      if (this.shuttingDown) {
-        result.process.kill()
-        return null
-      }
-      const launched = result.process
-      helper = launched
-      this.helper = launched
-      this.controlPath = result.path
-      this.verify = result.verify ?? null
-      this.lastInstance = null
-      this.watchHelper(launched)
+    let attached: Attached | null = null
+    if (!this.helper || this.helper.exit) {
+      const ready = await this.findHelper(intent)
+      if (!ready) return null
+      if (ready !== true) attached = ready
     }
-    const client = await this.connectWithin(this.timing.connectTimeoutMs)
-    if (!client) return null
-    const established = await this.establish(client)
+    let established: Established
+    if (attached) {
+      established = await this.establish(attached.client, attached.hello)
+    } else {
+      const client = await this.connectWithin(this.timing.connectTimeoutMs)
+      if (!client) return null
+      established = await this.establish(client)
+    }
     if (established.kind === 'retry') {
       this.setStatus('unavailable', `the network helper did not answer: ${established.message}`)
       return null
     }
     return established.kind === 'ok' ? established.client : null
+  }
+
+  // Points this.helper at a running helper: one an earlier Lychee session left behind (spec
+  // 10.3), or a new one. Returns the connection when it reattached, true when it launched a helper
+  // to connect to, and null, with the status set, when neither worked.
+  private async findHelper(intent: Intent): Promise<Attached | true | null> {
+    const found = await this.adopt()
+    if (found.kind === 'adopted') return found
+    if (this.abandoned(intent)) return this.stopStarting()
+    if (found.kind === 'refused') return this.fail(found.failure)
+    let result = await this.launchHelper()
+    if (
+      result.kind === 'failed' &&
+      intent === 'merge_interactive' &&
+      NEEDS_SETUP.has(result.status) &&
+      this.options.launcher.install &&
+      !this.abandoned(intent)
+    ) {
+      // The status stays 'starting' while the administrator prompt is up.
+      this.log(`setting up the network helper: ${result.message}`)
+      const installed = await this.setUpHelper()
+      if (installed.kind === 'failed') result = installed
+      else if (this.abandoned(intent)) return this.stopStarting()
+      else result = await this.launchHelper()
+    }
+    if (result.kind === 'launched') return this.follow(result)
+    // Why the start failed no longer matters once the switch is off.
+    if (this.abandoned(intent)) return this.stopStarting()
+    return result.selfConflict ? this.waitForLastHelper(result, intent) : this.fail(result)
+  }
+
+  // The switch went off (or Lychee is quitting) while combining was starting: nothing more is
+  // launched, and no prompt appears for a switch that reads off.
+  private abandoned(intent: Intent): boolean {
+    return this.shuttingDown || (intent !== 'repair' && !this.settings.enabled)
+  }
+
+  private stopStarting(): null {
+    if (this.shuttingDown) return null
+    if (this.exitNodeBlocked) this.refreshStatus()
+    else this.setStatus('off', null)
+    return null
+  }
+
+  // Spec 10.3: a helper whose client went away without quit (Lychee crashed or was force quit)
+  // keeps serving for its grace period. Reattaching to it costs no prompt, and a second helper
+  // would only exit 4 on its lock.
+  private async adopt(): Promise<Adoption> {
+    const launcher = this.options.launcher
+    let candidates: ExistingHelper[] = []
+    try {
+      candidates = (await launcher.existing?.()) ?? []
+    } catch (error) {
+      this.log(`cannot list where a running network helper would be: ${describe(error)}`)
+    }
+    let seen: Seen = 'gone'
+    for (const candidate of candidates) {
+      if (this.shuttingDown) break
+      const found = await this.adoptFrom(candidate)
+      if (found.kind !== 'none') return found
+      if (SEEN_ORDER.indexOf(found.seen) > SEEN_ORDER.indexOf(seen)) seen = found.seen
+    }
+    return { kind: 'none', seen }
+  }
+
+  private async adoptFrom(candidate: ExistingHelper): Promise<Adoption> {
+    const path = candidate.path
+    const opened = await this.openVerified(candidate)
+    if (!(opened instanceof NetdClient)) return { kind: 'none', seen: opened }
+    const client = opened
+    let hello: HelloResult
+    try {
+      hello = await client.handshake()
+    } catch (error) {
+      client.close()
+      // Another live client: a second helper would only exit 4 on the lock this one holds.
+      if (error instanceof NetdError && error.code === 'busy') {
+        this.log(`the network helper at ${path} is busy: ${error.message}`)
+        return { kind: 'refused', failure: failed('unavailable', BUSY_MESSAGE) }
+      }
+      // EOF before any byte means the helper's peer check refused this user (spec 3.3).
+      this.log(`not reattaching to the network helper at ${path}: ${describe(error)}`)
+      return { kind: 'none', seen: 'listening' }
+    }
+    if (hello.helper_version !== this.options.version) {
+      if (candidate.connectOnly) {
+        // No helper of Lychee's version can be started in its place, so this one is reported
+        // out of date and told to quit, as establish() does.
+        await client.quit(this.timing.quitTimeoutMs)
+        const message = outOfDate(hello.helper_version, this.options.version)
+        return { kind: 'refused', failure: failed('out_of_date', message) }
+      }
+      this.log(
+        `the running network helper (pid ${hello.pid}) is version ${hello.helper_version}, Lychee is ${this.options.version}; telling it to quit`
+      )
+      await client.quit(this.timing.quitTimeoutMs)
+      const gone = await this.waitGone(
+        hello.pid,
+        path,
+        this.timing.graceMs ?? hello.limits.grace_ms
+      )
+      return { kind: 'none', seen: gone ? 'gone' : 'listening' }
+    }
+    if (this.shuttingDown) {
+      client.close()
+      return { kind: 'none', seen: 'listening' }
+    }
+    const helper = (candidate.watch ?? adoptedHelper)(hello.pid)
+    this.log(`reattached to the running network helper at ${path} (pid ${hello.pid})`)
+    this.helper = helper
+    this.launched = null
+    this.controlPath = path
+    this.verify = candidate.verify ?? null
+    this.lastInstance = null
+    this.watchHelper(helper)
+    return { kind: 'adopted', client, hello }
+  }
+
+  // Connects to a candidate path and verifies the server before a byte is sent (spec 2.4 rule 6).
+  // A pipe without a free instance is tried again for up to ADOPT_CONNECT_MS.
+  private async openVerified(candidate: ExistingHelper): Promise<NetdClient | Seen> {
+    const deadline = Date.now() + ADOPT_CONNECT_MS
+    for (;;) {
+      let client: NetdClient
+      try {
+        client = await this.connectTo(candidate.path, ADOPT_CONNECT_MS)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code === 'ENOENT') return 'gone'
+        if (code === 'ECONNREFUSED') return 'refused'
+        this.log(`not reattaching to the network helper at ${candidate.path}: ${describe(error)}`)
+        return 'listening'
+      }
+      try {
+        await candidate.verify?.()
+        return client
+      } catch (error) {
+        client.close()
+        if (!pipeNotReady(error) || Date.now() >= deadline) {
+          this.log(`not reattaching to the network helper at ${candidate.path}: ${describe(error)}`)
+          return 'listening'
+        }
+      }
+      await sleep(this.timing.connectRetryMs)
+    }
+  }
+
+  // After quit a helper closes its socket and exits (spec 10.4). Waits for either, up to `ms`.
+  private async waitGone(pid: number, path: string, ms: number): Promise<boolean> {
+    const deadline = Date.now() + ms
+    for (;;) {
+      if (processGone(pid) || (await socketGone(path))) return true
+      if (Date.now() >= deadline || this.shuttingDown) return false
+      await sleep(this.timing.connectRetryMs)
+    }
+  }
+
+  // Exit 4 on the helper's own lock: the last session's helper still runs, perhaps in its grace
+  // period. Reattach to it if it answers, or launch once more after its control path has gone;
+  // report the conflict only after its grace period and a margin.
+  private async waitForLastHelper(
+    failure: FailedLaunch,
+    intent: Intent
+  ): Promise<Attached | true | null> {
+    if (!this.options.launcher.existing) return this.fail(failure)
+    this.log(`${failure.message}; waiting for it`)
+    const deadline = Date.now() + this.graceMs() + SELF_CONFLICT_EXTRA_MS
+    let last = failure
+    let relaunched = false
+    for (;;) {
+      await sleep(this.timing.reconnectEveryMs)
+      if (this.abandoned(intent)) return this.stopStarting()
+      const found = await this.adopt()
+      if (found.kind === 'adopted') return found
+      if (this.abandoned(intent)) return this.stopStarting()
+      if (found.kind === 'refused') return this.fail(found.failure)
+      const late = Date.now() >= deadline
+      // A helper that is shutting down refuses connections while it still holds its lock, so a
+      // refused socket counts as gone only once the wait is over.
+      if (!relaunched && (found.seen === 'gone' || (late && found.seen === 'refused'))) {
+        relaunched = true
+        const result = await this.launchHelper()
+        if (result.kind === 'launched') return this.follow(result)
+        if (this.abandoned(intent)) return this.stopStarting()
+        if (!result.selfConflict) return this.fail(result)
+        last = result
+      }
+      if (late) return this.fail(last)
+    }
+  }
+
+  private async launchHelper(): Promise<LaunchResult> {
+    try {
+      return await this.options.launcher.launch()
+    } catch (error) {
+      return {
+        kind: 'failed',
+        status: 'unavailable',
+        message: `the network helper could not be started: ${describe(error)}`
+      }
+    }
+  }
+
+  private async setUpHelper(): Promise<InstallResult> {
+    const launcher = this.options.launcher
+    if (!launcher.install) {
+      return { kind: 'failed', status: 'unsupported', message: 'the network helper needs no setup' }
+    }
+    try {
+      return await launcher.install()
+    } catch (error) {
+      return {
+        kind: 'failed',
+        status: 'unavailable',
+        message: `the network helper could not be set up: ${describe(error)}`
+      }
+    }
+  }
+
+  private follow(result: LaunchedHelper): true | null {
+    if (this.shuttingDown) {
+      result.process.kill()
+      return null
+    }
+    this.helper = result.process
+    this.launched = result.process
+    this.controlPath = result.path
+    this.verify = result.verify ?? null
+    this.lastInstance = null
+    this.watchHelper(result.process)
+    return true
+  }
+
+  private fail(failure: FailedLaunch): null {
+    this.setStatus(failure.status, failure.message, failure.selfConflict === true)
+    return null
   }
 
   private watchHelper(helper: HelperProcess): void {
@@ -458,25 +907,50 @@ export class MergeController {
         `helper exited with code ${exit.code ?? 'none'}${exit.signal ? ` (${exit.signal})` : ''}`
       )
       if (this.helper !== helper) return
+      const hello = this.session() ? this.hello : null
+      if (
+        hello &&
+        helper === this.launched &&
+        exit.code !== null &&
+        WRAPPER_EXITS.has(exit.code) &&
+        helper.pid !== hello.pid
+      ) {
+        // The launch was only a wrapper; the session is with a helper an earlier session left
+        // running. Follow that one, so a later drop is reconnected within its grace period
+        // instead of being taken for a stopped helper.
+        this.log(`following the running network helper (pid ${hello.pid}) instead`)
+        const adopted = adoptedHelper(hello.pid)
+        this.helper = adopted
+        this.launched = null
+        this.watchHelper(adopted)
+        return
+      }
       if (!this.client && !this.gate) this.helper = null
+    })
+  }
+
+  private connectTo(path: string, connectTimeoutMs?: number): Promise<NetdClient> {
+    return NetdClient.connect({
+      path,
+      clientVersion: this.options.version,
+      connect: this.options.connect,
+      connectTimeoutMs,
+      commandTimeoutMs: this.timing.commandTimeoutMs,
+      longCommandTimeoutMs: this.timing.longCommandTimeoutMs,
+      log: this.log
     })
   }
 
   private async tryConnect(): Promise<NetdClient | null> {
     if (!this.controlPath) return null
-    const client = await NetdClient.connect({
-      path: this.controlPath,
-      clientVersion: this.options.version,
-      connect: this.options.connect,
-      commandTimeoutMs: this.timing.commandTimeoutMs,
-      longCommandTimeoutMs: this.timing.longCommandTimeoutMs,
-      log: this.log
-    })
+    const client = await this.connectTo(this.controlPath)
     if (!this.verify) return client
     try {
       await this.verify()
     } catch (error) {
       client.close()
+      // Thrown on, so the caller connects again; any other failure is a squatted name (spec 2.4).
+      if (pipeNotReady(error)) throw error
       this.setStatus('unavailable', `the network helper could not be verified: ${describe(error)}`)
       return null
     }
@@ -514,41 +988,45 @@ export class MergeController {
 
   private helperFailed(helper: HelperProcess): void {
     const exit = helper.exit ?? { code: null, signal: null }
-    const { status, message } = exitStatus(exit, helper.stderr, this.platform)
-    this.setStatus(status, message)
+    const { status, message, selfConflict } = exitStatus(exit, helper.stderr, this.platform)
+    this.showIdle(status, message, selfConflict === true)
     if (this.helper === helper) this.helper = null
   }
 
-  private async establish(client: NetdClient): Promise<Established> {
+  // `ready` is the hello of a connection adopt() already checked.
+  private async establish(client: NetdClient, ready?: HelloResult): Promise<Established> {
     let hello: HelloResult
-    try {
-      hello = await client.handshake()
-    } catch (error) {
-      client.close()
-      if (!(error instanceof NetdError)) return { kind: 'retry', message: describe(error) }
-      if (error.code === 'version_unsupported') {
-        this.setStatus(
-          'out_of_date',
-          `the network helper speaks protocol ${JSON.stringify(error.data?.supported ?? [])}, Lychee speaks 1`
-        )
-      } else if (error.code === 'busy') {
-        this.setStatus('unavailable', BUSY_MESSAGE)
-      } else {
-        this.setStatus(
-          'unavailable',
-          `the network helper refused the session: ${error.code}: ${error.message}`
-        )
+    if (ready) {
+      hello = ready
+    } else {
+      try {
+        hello = await client.handshake()
+      } catch (error) {
+        client.close()
+        if (!(error instanceof NetdError)) return { kind: 'retry', message: describe(error) }
+        if (error.code === 'version_unsupported') {
+          this.setStatus(
+            'out_of_date',
+            `the network helper speaks protocol ${JSON.stringify(error.data?.supported ?? [])}, Lychee speaks 1`
+          )
+        } else if (error.code === 'busy') {
+          this.setStatus('unavailable', BUSY_MESSAGE)
+        } else {
+          this.setStatus(
+            'unavailable',
+            `the network helper refused the session: ${error.code}: ${error.message}`
+          )
+        }
+        return { kind: 'fatal' }
       }
-      return { kind: 'fatal' }
-    }
-    if (hello.helper_version !== this.options.version) {
-      this.setStatus(
-        'out_of_date',
-        `the network helper is version ${hello.helper_version}, Lychee is ${this.options.version}`
-      )
-      const closed = await client.quit(this.timing.quitTimeoutMs)
-      if (!closed) this.helper?.kill()
-      return { kind: 'fatal' }
+      if (hello.helper_version !== this.options.version) {
+        this.setStatus('out_of_date', outOfDate(hello.helper_version, this.options.version))
+        const closed = await client.quit(this.timing.quitTimeoutMs)
+        // Only a process this controller launched is killed: a helper it did not start may be
+        // a different process from the launched one, or root, which a kill cannot reach.
+        if (!closed && this.helper && this.helper === this.launched) this.helper.kill()
+        return { kind: 'fatal' }
+      }
     }
     const fresh = hello.instance !== this.lastInstance
     this.lastInstance = hello.instance
@@ -595,6 +1073,11 @@ export class MergeController {
   private async subscribeAndApply(client: NetdClient, fresh: boolean): Promise<void> {
     await client.request('subscribe', { interval_ms: STATS_INTERVAL_MS })
     await this.refreshSnapshot(client)
+    // Switched off while no session was up, or reattached to a helper still merging: the helper
+    // never stops by itself, so it is told to.
+    if (!this.settings.enabled && this.helperState && this.helperState.state !== 'off') {
+      await this.apply(client, 'off')
+    }
     if (!fresh) {
       this.sessionReady = true
       return
@@ -619,12 +1102,12 @@ export class MergeController {
     this.sessionReady = true
   }
 
-  private async apply(client: NetdClient, cmd: Cmd, args: object): Promise<void> {
+  private async apply(client: NetdClient, cmd: Cmd, args?: object): Promise<void> {
     try {
       await client.request(cmd, args)
     } catch (error) {
       if (error instanceof ConnectionClosedError) throw error
-      this.log(`${cmd} ${JSON.stringify(args)} failed: ${describe(error)}`)
+      this.log(`${cmd} ${JSON.stringify(args ?? {})} failed: ${describe(error)}`)
     }
   }
 
@@ -698,6 +1181,18 @@ export class MergeController {
   }
 
   private reapply(client: NetdClient, data: StatsData): void {
+    // Options changed while no session was up reach a helper that kept its instance this way.
+    if (data.ipv6 && data.ipv6.mode !== this.settings.ipv6) {
+      this.reapplyOnce(client, 'set_ipv6', { mode: this.settings.ipv6 }, 'set_ipv6')
+    }
+    if (data.autopause && data.autopause.enabled !== this.settings.autoPause) {
+      this.reapplyOnce(
+        client,
+        'set_autopause',
+        { enabled: this.settings.autoPause },
+        'set_autopause'
+      )
+    }
     for (const adapter of data.adapters) {
       if (!adapter.present) continue
       const exclude = this.heldOut(adapter.name)
@@ -716,14 +1211,49 @@ export class MergeController {
   private reapplyOnce(
     client: NetdClient,
     cmd: Cmd,
-    args: { adapter: string; weight?: number }
+    args: { adapter: string; weight?: number } | { mode: string } | { enabled: boolean },
+    key = `${cmd}:${'adapter' in args ? args.adapter : ''}`
   ): void {
-    const key = `${cmd}:${args.adapter}`
     if (this.reapplying.has(key)) return
     this.reapplying.add(key)
     void this.apply(client, cmd, args)
       .catch(() => undefined)
       .finally(() => this.reapplying.delete(key))
+  }
+
+  // No helper is in session, so nothing is measured any more. The adapter list stays, because the
+  // kept history and the chart's order follow `present`; every live number, every link state and
+  // the helper's own state are cleared.
+  private dropLiveState(): void {
+    this.helperState = null
+    this.lastDiscoverySeq = null
+    const snapshot = this.snapshot
+    if (!snapshot) return
+    this.snapshot = {
+      ...snapshot,
+      state: 'off',
+      error: null,
+      tun: { name: null, open: false },
+      totals: {
+        ...snapshot.totals,
+        link_in_bps: 0,
+        link_out_bps: 0,
+        relayed_in_bps: 0,
+        relayed_out_bps: 0,
+        active_flows: 0,
+        adapters_usable: 0
+      },
+      adapters: snapshot.adapters.map((adapter) => ({
+        ...adapter,
+        state: 'none',
+        state6: 'none',
+        link_in_bps: 0,
+        link_out_bps: 0,
+        relayed_in_bps: 0,
+        relayed_out_bps: 0,
+        active_flows: 0
+      }))
+    }
   }
 
   private onClose(error: ConnectionClosedError): void {
@@ -732,8 +1262,12 @@ export class MergeController {
     this.reapplying.clear()
     if (this.shuttingDown) return
     if (error.reason === 'quit') {
-      this.helperState = null
-      if (this.status !== 'out_of_date') this.setStatus('off', null)
+      if (this.status !== 'out_of_date') {
+        this.showIdle('off', null)
+      } else {
+        this.dropLiveState()
+        this.pushSoon(true)
+      }
       return
     }
     this.log(`connection lost: ${error.message}`)
@@ -745,12 +1279,17 @@ export class MergeController {
       if (this.gate === gate) this.gate = null
     })
     this.gate = gate
+    this.gateInteractive = false
+  }
+
+  private graceMs(): number {
+    return this.timing.graceMs ?? this.limits.grace_ms
   }
 
   private async recover(): Promise<NetdClient | null> {
     const helper = this.helper
     this.setStatus('reconnecting', RECONNECTING_MESSAGE)
-    const deadline = Date.now() + (this.timing.graceMs ?? this.limits.grace_ms)
+    const deadline = Date.now() + this.graceMs()
     for (let attempt = 0; !this.shuttingDown; attempt++) {
       if (!helper || helper.exit || !this.controlPath) break
       if (attempt > 0) {
@@ -763,9 +1302,11 @@ export class MergeController {
       } catch {
         continue
       }
-      if (!client) return null
+      // A squatted name, another live client or another version: the status says which, and
+      // nothing live is left from the helper this session had.
+      if (!client) return this.endRecovery()
       const established = await this.establish(client)
-      if (established.kind === 'fatal') return null
+      if (established.kind === 'fatal') return this.endRecovery()
       if (established.kind === 'retry') continue
       if (established.fresh && this.settings.enabled) {
         this.pendingOn++
@@ -782,40 +1323,49 @@ export class MergeController {
     return null
   }
 
+  private endRecovery(): null {
+    this.dropLiveState()
+    this.pushSoon(true)
+    return null
+  }
+
   private helperLost(helper: HelperProcess | null): void {
     const exit = helper?.exit
     let detail: string | null = null
     if (helper && exit && exit.code !== null && exit.code !== 0) {
       detail = exitStatus(exit, helper.stderr, this.platform).message
     }
-    this.helperState = null
     const stopped = detail ? `${STOPPED_MESSAGE}: ${detail}` : STOPPED_MESSAGE
     const code = exit && exit.code !== null ? ` (exit ${exit.code})` : ''
     this.log(`watchdog: ${stopped}${code}`)
-    this.setStatus('stopped', stopped)
+    this.showIdle('stopped', stopped)
     if (helper && !exit) helper.kill()
     if (this.helper === helper) this.helper = null
   }
 
-  private commandFailed(error: unknown, cmd: Cmd): void {
-    if (error instanceof ConnectionClosedError) return
+  // Returns true when the failure is one the user has to act on before `on` can succeed.
+  private commandFailed(error: unknown, cmd: Cmd): boolean {
+    if (error instanceof ConnectionClosedError) return false
     if (!(error instanceof NetdError)) {
       this.log(`${cmd} failed: ${describe(error)}`)
-      return
+      return false
     }
     this.log(`${cmd} failed: ${error.code}: ${error.message}`)
+    let mustAct = false
     switch (error.code) {
       case 'unsupported_platform':
         this.commandFailure = {
           status: 'unsupported',
           message: typeof error.data?.error === 'string' ? error.data.error : error.message
         }
+        mustAct = true
         break
       case 'no_adapters':
         this.commandFailure = { status: 'error', message: NO_ADAPTERS_MESSAGE }
         break
       case 'permission_denied':
         this.commandFailure = { status: 'needs_permission', message: error.message }
+        mustAct = true
         break
       case 'internal':
         break
@@ -823,6 +1373,7 @@ export class MergeController {
         this.commandFailure = { status: 'error', message: error.message }
     }
     this.refreshStatus()
+    return mustAct
   }
 
   private refreshStatus(): void {
@@ -854,7 +1405,17 @@ export class MergeController {
     }
   }
 
-  private setStatus(status: MergeStatus, message: string | null): void {
+  // Shows a status with nothing live in it. setStatus pushes only when the status changes, and
+  // the cleared numbers have to reach the window even when it does not.
+  private showIdle(status: MergeStatus, message: string | null, selfConflict = false): void {
+    this.dropLiveState()
+    const unchanged = this.status === status && this.message === message
+    this.setStatus(status, message, selfConflict)
+    if (unchanged) this.pushSoon(true)
+  }
+
+  private setStatus(status: MergeStatus, message: string | null, selfConflict = false): void {
+    this.selfConflict = selfConflict
     if (this.status === status && this.message === message) return
     this.status = status
     this.message = message

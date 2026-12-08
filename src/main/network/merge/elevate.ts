@@ -77,6 +77,11 @@ export type RemoveResult = { kind: 'removed' } | FailedLaunch
 export interface ExistingHelper {
   path: string
   verify?: () => Promise<void>
+  // Follows the helper found at `path` once it answered hello. Without it, adoptedHelper(pid).
+  watch?: (pid: number) => HelperProcess
+  // The launcher only connects to this helper and cannot start another in its place, so one of
+  // another version is reported out of date rather than replaced.
+  connectOnly?: boolean
 }
 
 export interface Launcher {
@@ -893,6 +898,7 @@ export function connectOnlyLauncher(path: string): Launcher {
       path,
       process: watchedHelper(path)
     }),
-    existing: async () => [{ path }]
+    // The helper found there is the one launch() would watch, exit report included.
+    existing: async () => [{ path, watch: () => watchedHelper(path), connectOnly: true }]
   }
 }
