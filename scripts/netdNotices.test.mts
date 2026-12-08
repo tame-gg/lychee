@@ -2,11 +2,31 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { STDLIB_HEADING, noticeHeadings, noticeModules, writeNotices } from './netd-notices.mjs'
 
-const skip = spawnSync('go', ['version']).status === 0 ? false : 'go is not installed'
+const netdDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'native', 'netd')
+
+// writeNotices needs the source of every module the helper links, on every target. Skip where Go
+// is missing or cannot fetch them, such as offline with a cold module cache, or with a local Go
+// older than go.mod's and GOTOOLCHAIN=local.
+function skipReason(): string | false {
+  if (spawnSync('go', ['version']).status !== 0) return 'go is not installed'
+  const download = spawnSync('go', ['mod', 'download'], {
+    cwd: netdDir,
+    encoding: 'utf8',
+    timeout: 120_000
+  })
+  if (download.status !== 0) {
+    const reason = download.stderr?.trim() || download.error?.message || 'no output'
+    return `the native/netd modules cannot be downloaded: ${reason}`
+  }
+  return false
+}
+
+const skip = skipReason()
 
 test(
   'the notices cover the modules linked into lychee-netd and the Go standard library',
