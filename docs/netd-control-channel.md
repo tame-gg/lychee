@@ -5,12 +5,12 @@ network helper (started as `lychee-netd serve --control <path>`), and an unprivi
 Lychee Electron app's main process). The helper's engine was ported from net-merge (v0.3.1, `227c4dd`)
 into this repository under `native/netd/`; `docs/netmerge-plan.md` is the plan this implements.
 
-|                               |                                                                                                                                                                                                                                                                                                                                                                                                               |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Protocol version              | 1                                                                                                                                                                                                                                                                                                                                                                                                             |
-| Document revision             | 2026-10-22, rev. 3: the deb/rpm helper is runnable by the installing user only (group `lychee`, mode `0750`) and a peer must be the socket's owner, root included, in 2.2, 3.3, 3.6, 10.6 and 11; rev. 2 (2026-10-19) added clarifications from the fake netd (#12) in 2.7, 4.1, 4.3, 6.2, 7.11, 7.14, 8.1, 8.2, 10.1 and Appendix B (draft for review; sections 2, 3 and 11 are the security review's scope) |
-| Implements                    | plan items L-1 (helper) and L-3 (client) of `docs/netmerge-plan.md` in this repository (sections 3, 4, 6, 9, 13 and "Security requirements (from review)")                                                                                                                                                                                                                                                    |
-| Code this was written against | `native/netd/cmd/lychee-netd/main.go`, `native/netd/internal/{engine,nics,tun,platform,logx}` and `native/netd/internal/control/autopause.go`, as ported from net-merge commit `227c4dd` (0.3.1). Paths below are relative to `native/netd/` unless they start with `native/`, `src/` or `docs/`.                                                                                                             |
+|                               |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Protocol version              | 1                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Document revision             | 2026-12-08, rev. 4: matched to the implementation: the macOS run-directory chain (2.3, 3.5, 11), the two exit-4 messages (2.5, 2.7, 10.2, 10.7), the macOS setup and removal (3.3, 10.6, 11), the AppImage's staged copy (3.6, 10.6), the Windows install folder and on-demand task (3.6, 10.6, 11, 12.7), the startup order and the cleanup at every start (7.5, 7.13, 10.2, 10.5), reattaching to a running helper (10.3) and the end-to-end tests (12.7); rev. 3 (2026-10-22): the deb/rpm helper is runnable by the installing user only (group `lychee`, mode `0750`) and a peer must be the socket's owner, root included, in 2.2, 3.3, 3.6, 10.6 and 11; rev. 2 (2026-10-19) added clarifications from the fake netd (#12) in 2.7, 4.1, 4.3, 6.2, 7.11, 7.14, 8.1, 8.2, 10.1 and Appendix B (draft for review; sections 2, 3 and 11 are the security review's scope) |
+| Implements                    | plan items L-1 (helper) and L-3 (client) of `docs/netmerge-plan.md` in this repository (sections 3, 4, 6, 9, 13 and "Security requirements (from review)")                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Code this was written against | `native/netd/cmd/lychee-netd/main.go`, `native/netd/internal/{engine,nics,tun,platform,logx}` and `native/netd/internal/control/autopause.go`, as ported from net-merge commit `227c4dd` (0.3.1). Paths below are relative to `native/netd/` unless they start with `native/`, `src/` or `docs/`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are to be read as in RFC 2119. Text marked
 _informative_ explains intent and does not bind implementations.
@@ -215,10 +215,16 @@ installs (section 3.3).
 Rules:
 
 1. The control path MUST be exactly `/var/run/lychee-netd/netd.sock` (exit 3 otherwise).
-2. The directory is created `0755` if missing and checked with `lstat` as in Linux rule 2. The parent
-   chain is checked with `rootOnly`-style ownership checks (`internal/platform/install_darwin.go`):
-   every component of both `/var/run/lychee-netd` and its symlink-resolved form
-   (`/private/var/run/lychee-netd`) MUST be owned by root and MUST NOT be group or world writable.
+2. `/var` is a symlink to `private/var`, so the chain above the directory is checked in its resolved
+   form before anything is created: `/private/var/run`, `/private/var`, `/private` and `/` MUST each
+   be a real directory (not a symlink) owned by root, and MUST NOT be world writable. Group write is
+   allowed only when the group is `wheel` (gid 0) or `daemon` (gid 1), because stock macOS ships
+   `/private/var/run` as `root:daemon` `0775`; only root and the system daemon account hold those
+   groups, never the GUI user (`staff`, `admin`). This is `platform.RootOnlyRunDir`
+   (`internal/platform/rootowned_darwin.go`); Linux keeps the stricter `platform.RootOnly`. The
+   directory itself stays strict: the helper creates `/var/run/lychee-netd` if it is missing, refuses
+   a symlink or a directory that root does not own, sets it to `root:wheel` `0755` through a
+   descriptor opened with `O_NOFOLLOW`, then checks it with `lstat` as in Linux rule 2.
 3. Before anything else, the helper checks its own binary (section 3.3, "self-check"). A helper that is
    not root-owned, or that sits under a directory writable by non-root, refuses to start.
 4. The authorized uid is `SUDO_UID` (section 3.2).
@@ -279,7 +285,9 @@ The order is normative because it is what removes the windows in which someone e
 could have planted something.
 
 1. Probe net-merge's lock names, then take the single-instance lock (`platform.SingleInstance`, section
-   10.7). Either held: exit 4, "another connection-merging tool is running".
+   10.7). A held net-merge lock is exit 4 with `another connection-merging tool is running`; Lychee's
+   own lock held by another `lychee-netd` is exit 4 with `lychee-netd is already running`. The engine
+   then starts, with its cleanup of stale state, before the steps below (section 10.2).
 2. Validate or create the directory (sections 2.2, 2.3).
 3. Handle a pre-existing path (section 2.6).
 4. Set the process umask to `0077`, `bind()` the socket (the file is created `0600`), then restore the
@@ -325,9 +333,17 @@ frames on the channel; a client sees them through its launch API, never through 
 | 5    | the transport could not be created (bind/listen failed, pipe name taken)                                                                  |
 | 6    | `needs_admin` (Windows): the process token is not elevated or not a member of Administrators (section 2.4 rule 7)                         |
 
+For exit 4 the last stderr line says whose lock is held: exactly `another connection-merging tool is
+running` for net-merge's, and exactly `lychee-netd is already running` for Lychee's own, typically
+held by the last Lychee session's helper while it waits out its grace period. net-merge's is checked
+first, so its line wins when both are held. Neither line has an `error:` prefix.
+
 The client maps 3 to "needs permission / not installed", 4 to "another connection-merging tool is
-running", 5 to "helper unavailable, retry" and 6 to "Combining connections system-wide needs an
-administrator account on this PC".
+running" (the helper's own line), 5 to "helper unavailable, retry" and 6 to "Combining connections
+system-wide needs an administrator account on this PC". Exit 4 with `lychee-netd is already running`
+is not reported at once: the client waits for the last helper and reattaches to it or starts a new
+one (section 10.3), and only after the grace period says "the network helper from the last Lychee
+session is still stopping".
 
 ---
 
@@ -382,11 +398,27 @@ Only the socket's owner is accepted: a root peer is refused like any other uid u
 uid is 0. Root can read the socket regardless, so the refusal costs nothing; what it buys is a single
 rule on every path, capabilities, `pkexec` and `sudo` alike.
 
-**macOS sudoers rule and self-check (S2).** Lychee's one-time setup (an admin prompt) copies the helper
-to `/Library/PrivilegedHelperTools/gg.tame.lychee.netd` with `copyRootOwned` semantics
-(`internal/platform/install_darwin.go`: temporary file, `chown 0:0`, mode `0755`, rename; refused if
-any parent directory is writable by non-root) and installs `/etc/sudoers.d/lychee-netd`, mode `0440`,
-owned by `root:wheel`, validated with `visudo -cf` on the temporary file before it is moved into place.
+**macOS sudoers rule and self-check (S2).** Lychee sets the helper up in one administrator prompt
+(`osascript … with administrator privileges`; the script is built by
+`src/main/network/merge/macInstall.ts`). The prompt appears only when the user asks for it: by
+switching Combine connections on while the helper is missing or out of date, or with Set up network
+helper or Update network helper. It runs one `/bin/sh` script, which stops at the first failure:
+
+1. `/Library` and `/Library/PrivilegedHelperTools` MUST be real directories owned by root with no
+   group or world write bit. `/Library/PrivilegedHelperTools` is created `0755` when it is missing;
+   an existing one (stock macOS has it `root:wheel` `1755`) is never changed.
+2. The bundled helper is copied with `cp -X` to a temporary file beside the target. Its
+   `com.apple.quarantine` attribute, which `cp -X` still copies, is deleted, and the file is set to
+   `root:wheel`, mode `0755`, and renamed to `/Library/PrivilegedHelperTools/gg.tame.lychee.netd`.
+3. The rule below is written under `umask 077` to a temporary file in `/etc/sudoers.d`, validated
+   with `visudo -cf`, set to `root:wheel`, mode `0440`, and renamed to `/etc/sudoers.d/lychee-netd`.
+4. The installed rule is read back: the expected content is written to a second temporary file and
+   compared with it by `cmp`, and `stat` must report owner `0:0` and mode `440`. Any difference
+   deletes the rule and fails the setup.
+
+sudo skips files in `/etc/sudoers.d` whose names contain a `.`, so the temporary files are never read
+as rules, and only root can write that directory. After the prompt the unprivileged client runs
+`sudo -n -l` with the exact launch command line; the setup counts as done only if sudo accepts it.
 The file's content is written exactly, byte for byte, as these two lines (one comment, one rule, a
 newline after each, nothing else):
 
@@ -395,28 +427,39 @@ newline after each, nothing else):
 <user> ALL=(root) NOPASSWD: /Library/PrivilegedHelperTools/gg.tame.lychee.netd serve --control /var/run/lychee-netd/netd.sock
 ```
 
-`<user>` is the installing user's short name, validated against `^[A-Za-z0-9._-]+$`. The rule MUST
-match the exact argument vector as well as the binary path: no wildcards, no trailing `*`, no `""`
-empty-arguments variant. sudo compares the command line exactly, so any other subcommand (including
-`version`), flag, control path or binary path is refused (with `-n`, refused outright instead of
-prompting). Consequently Lychee's launch MUST be exactly
+`<user>` is the installing user's short name, validated against `^[A-Za-z0-9._-]+$`; a name that
+sudoers would read as `ALL` or as an alias (capitals, digits and underscores starting with a capital,
+such as `ADMINS`) is refused. The rule MUST match the exact argument vector as well as the binary path:
+no wildcards, no trailing `*`, no `""` empty-arguments variant. sudo compares the command line exactly,
+so any other subcommand (including `version`), flag, control path or binary path is refused (with `-n`,
+refused outright instead of prompting). Consequently Lychee's launch MUST be exactly
 `sudo -n /Library/PrivilegedHelperTools/gg.tame.lychee.netd serve --control /var/run/lychee-netd/netd.sock`
-(no extra arguments, no environment options, no shell). Lychee re-reads and byte-compares the installed
-file before relying on it: the elevated setup step reads `/etc/sudoers.d/lychee-netd` back immediately
-after the rename and compares it with the content above (with `<user>` substituted), failing the setup on
-any difference, a mode other than `0440` or an owner other than `root:wheel` (the file is unreadable to
-the GUI user, so this is where a byte comparison is possible); and before every launch the unprivileged
-client runs `sudo -n -l` with that exact command line, which succeeds only if sudo itself accepts it.
-Anything else is "helper not installed" and offers the setup again rather than attempting the launch.
-`cleanup` is not in the rule; it is performed over the channel (section 7.13).
+(no extra arguments, no environment options, no shell). The byte comparison of the installed rule
+happens inside the setup prompt (step 4 above), because the file is unreadable to the GUI user.
+
+Launching never prompts. Before every launch the unprivileged client checks, in this order: that the
+helper, `/Library/PrivilegedHelperTools`, `/Library` and `/` are owned by root with no group or world
+write bit and that none of them is a symlink (`lstat`), otherwise "helper not installed"; that
+`lychee-netd version` of the installed copy reports Lychee's own version, otherwise "helper out of
+date"; and that `sudo -n -l` with that exact command line succeeds, which it does only if sudo itself
+accepts it, otherwise "helper not installed". Both statuses offer the setup again rather than
+attempting the launch. `cleanup` is not in the rule; it is performed over the channel (section 7.13).
+The rule file holds one user's rule: on a Mac with several accounts, the latest account to run the
+setup is the one allowed.
+
+Remove network helper (on the Network page) switches combining off and stops the helper with `quit`,
+then removes, in one administrator prompt, the rule first (so a later failure never leaves a
+password-free rule behind), then the helper, the lock file `/var/run/lychee-netd.lock` and
+`/var/run/lychee-netd`.
 
 At start, when its effective uid is 0, the helper MUST verify its own binary before doing anything
-else: `os.Executable()`, resolved through symlinks, MUST be a regular file owned by uid 0 whose mode has
-no group or world write bit, and every directory above it (unresolved and resolved path) MUST be owned by
-uid 0 with no group or world write bit. On failure the helper exits 3 without creating anything. This
-is the `rootOnly` check from `install_darwin.go` applied to the running binary; it is also applied on
-Linux when the helper runs as root (where `pkexec` runs whatever path the user names, this check is
-advisory: see section 3.6).
+else: `os.Executable()`, resolved through symlinks, MUST be a regular file owned by uid 0 whose mode
+has no group or world write bit, and every directory above it (unresolved and resolved path) MUST be
+owned by uid 0 with no group or world write bit. On failure the helper exits 3 without creating
+anything. This is `platform.SelfCheck` (`internal/platform/rootowned_unix.go`), which applies
+`platform.RootOnly` to both chains of the running binary; it is also applied on Linux when the helper
+runs as root (where `pkexec` runs whatever path the user names, this check is advisory: see section
+3.6).
 
 ### 3.4 Peer check on Windows
 
@@ -456,7 +499,7 @@ creation.
 | Directory exists, is a directory by `lstat` (no symlink) | MUST                            | MUST                                |
 | Directory owner                                          | uid 0                           | helper's uid                        |
 | Directory mode                                           | no group/world write (`0755`)   | no group/world bits at all (`0700`) |
-| Parent chain root-owned, no group/world write            | MUST (`rootOnly`)               | not required                        |
+| Parent chain root-owned, not writable by other users     | MUST (macOS: 2.3 rule 2)        | not required                        |
 | `$XDG_RUNTIME_DIR` owned by uid, mode `0700`             | n/a                             | MUST (production path)              |
 | Pre-existing path handling                               | section 2.6                     | section 2.6                         |
 | Socket mode after creation                               | `0600`, owned by authorized uid | `0600`, owned by the user           |
@@ -473,15 +516,15 @@ What the channel defends against, what it does not, and why.
 | Symlink planted at the control path or in its directory                                                                | Never followed: `lstat` everywhere, a symlink is a refusal, `unlink` only of a socket owned by the expected owner in a directory only that owner can write. Root helpers only operate on a fixed path in a root-owned chain, so no user-controlled component exists.                                                                                                                                                                                                                                                                                          | 2.2, 2.3, 2.6          |
 | A process running as the authorized user (including malware as that user)                                              | **Trusted.** It can turn merging on and off, exclude adapters, change weights and quit the helper. It can also create further instances of the Windows pipe (the user ACE must include `GENERIC_WRITE`, which carries `FILE_CREATE_PIPE_INSTANCE`) and race the client. The channel does not protect the user from their own account. What it guarantees even then: no operation exists that takes a path, a program name or free-form text that reaches a shell, `exec`, or the filesystem, so a same-user compromise gains no privilege through the helper. | 7, 11                  |
 | Root / SYSTEM / an elevated administrator                                                                              | Trusted; they can do everything the helper can without it. Root peers are still refused on Unix (section 3.3): the channel has one rule, the socket's owner.                                                                                                                                                                                                                                                                                                                                                                                                  |
-| The helper binary or a parent directory is replaced by the user (macOS sudoers; Windows scheduled task; Linux deb/rpm) | The sudoers rule only names a root-owned path; install-time `copyRootOwned` and the runtime self-check refuse a non-root-owned binary or a user-writable parent. Windows: the elevated copy step places the helper in `%ProgramFiles%\Lychee\helper`, verifies its ACL (only SYSTEM and Administrators may write) and the helper's signature or SHA-256, and the task points only there. Linux deb/rpm: `/usr/lib/lychee/lychee-netd` owned by `root:lychee`, mode `0750`, with `setcap`.                                                                     | plan section 4         |
-| Linux AppImage via `pkexec`                                                                                            | The binary runs from a user-writable location. Accepted because `pkexec` asks for the administrator password on every start, so a swapped binary gains nothing the user does not type the password for. The self-check of 3.3 cannot be satisfied there and is skipped when the resolved executable is not root-owned _and_ `PKEXEC_UID` is set; it still logs a warning.                                                                                                                                                                                     | plan section 4         |
-| The one-time privileged install step itself (macOS admin prompt copying from the app bundle, Windows elevated copy)    | Trusts the helper binary inside the bundle at that moment. A same-user attacker who already modified the bundle before the user approves the prompt gets root/admin at that step. Inherent to any admin-prompted install from a user-writable location; mitigated by the hash/signature verification in the copy step and fixed properly by code signing plus `SMAppService`. Flagged for S2.                                                                                                                                                                 | plan section 4         |
+| The helper binary or a parent directory is replaced by the user (macOS sudoers; Windows scheduled task; Linux deb/rpm) | The sudoers rule names only a root-owned path; setup and every launch check that the helper and its parents are root-only, and the self-check refuses a non-root-owned binary or a user-writable parent. Windows: `%ProgramFiles%\Lychee Network Helper` may be changed only by SYSTEM and Administrators (Users read and run); the install and every start check that ACL, the copies' SHA-256 and the task `\Lychee\lychee-netd-<SID>`, which points only there. Linux deb/rpm: `/usr/lib/lychee/lychee-netd`, `root:lychee` `0750`, with `setcap`.         | plan section 4         |
+| Linux AppImage via `pkexec`                                                                                            | Root cannot open the AppImage's FUSE mount (no `allow_other`), so `pkexec` runs a copy staged in `$XDG_RUNTIME_DIR/lychee-helper` or `~/.cache/lychee/helper` that must match the bundled helper's SHA-256 (10.6). The copy is as user-writable as the AppImage itself, and that is accepted: `pkexec` asks for the administrator password on every start, so a swapped binary gains nothing the user does not type the password for. The self-check of 3.3 fails there; with `PKEXEC_UID` set the helper logs a warning and continues.                       | plan section 4         |
+| The one-time privileged install step itself (macOS admin prompt copying from the app bundle, Windows elevated copy)    | Trusts the helper binary inside the bundle at that moment. A same-user attacker who already modified the bundle before the user approves the prompt gets root/admin at that step. Inherent to any admin-prompted install from a user-writable location. Windows checks the copies' hashes, but a per-user install's `app.asar`, which records them, is just as writable; macOS checks none (osx-sign re-signs the helper after its hash is taken). Fixed properly by code signing plus `SMAppService`. Flagged for S2.                                        | plan section 4         |
 | A standard Windows account whose UAC credential prompt elevated the helper as another administrator                    | The helper belongs to that administrator: its pipe name and DACL carry the administrator's SID, the standard user's Lychee cannot open it, and merging stays off. Fails safe; the client detects it and asks for an administrator account (sections 2.4, 10.6). A `RunLevel HighestAvailable` task started by a standard user yields a limited token: the helper exits 6 at start.                                                                                                                                                                            | 2.4, 2.7, 10.6         |
 | A standalone net-merge installed on the same machine                                                                   | Both tools would install the same `/1` routes. The helper probes net-merge's lock names and exits 4 while one is held; its own adapter name and Wintun GUID differ from net-merge's, so the adapters never collide.                                                                                                                                                                                                                                                                                                                                           | 10.7                   |
 | Malformed, oversized or flooding input from the authorized user                                                        | Bounded: 64 KiB frames, 16 unanswered requests, 4 pending connections, 5 s `hello` timeout, 30 s write stall limit, strict decoding. Errors close the connection where the decoder cannot recover.                                                                                                                                                                                                                                                                                                                                                            | 4, 9                   |
 | Information disclosure                                                                                                 | Stats expose adapter names, addresses and traffic rates to the authorized user only. The helper never reveals environment, file contents or other users' data.                                                                                                                                                                                                                                                                                                                                                                                                | 8                      |
-| Environment manipulation                                                                                               | `sudo` and `pkexec` sanitize the environment. The helper reads only `PKEXEC_UID`, `SUDO_UID` and (user case) `XDG_RUNTIME_DIR`. System tools are run by absolute path (`/sbin/route`, `/sbin/ifconfig`, `/usr/sbin/networksetup`; on Windows `%SystemRoot%\System32\netsh.exe`, `route.exe`, `WindowsPowerShell\v1.0\powershell.exe`) with arguments built only from constants and discovery results, never from client input.                                                                                                                                | 11                     |
-| Crash of the helper                                                                                                    | The TUN is a file descriptor: adapter and routes vanish with the process on all three platforms. Residue: macOS scoped default routes and the Windows weak-host restore file, cleaned at the next start and by `cleanup`. The socket file stays and is handled as stale next time.                                                                                                                                                                                                                                                                            | 10.5                   |
+| Environment manipulation                                                                                               | `sudo` and `pkexec` sanitize the environment. The helper reads only `PKEXEC_UID`, `SUDO_UID` and (user case) `XDG_RUNTIME_DIR`. System tools are run by absolute path (`/sbin/route`, `/sbin/ifconfig`, `/usr/sbin/networksetup`; on Windows `netsh.exe` and `route.exe` from the system directory) with arguments built only from constants and discovery results, never from client input. The Windows helper starts no PowerShell: it reads adapters' weak-host settings through `GetIpInterfaceEntry`.                                                    | 11                     |
+| Crash of the helper                                                                                                    | The TUN is a file descriptor: adapter and routes vanish with the process on all three platforms. Residue: the Linux source-address rules (priorities 32700 and 32701) and the default routes copied into tables 52000+ifindex, macOS scoped default routes, and Windows weak-host settings recorded in the restore file. The next helper start removes or restores all of it before it creates its control path, and `cleanup` does the same on request. The socket file stays and is handled as stale next time.                                             | 10.5                   |
 | Out of scope                                                                                                           | Kernel or driver vulnerabilities (TUN, Wintun), physical access, other software that also installs `/1` routes (Tailscale exit nodes), and anything a root or SYSTEM attacker can do.                                                                                                                                                                                                                                                                                                                                                                         |
 
 ---
@@ -865,7 +908,10 @@ after the response.
 
 Manual start. Equivalent to the tray's "Start merging" (`trayUI.manual(true)`): records the user's
 intent for autopause (`autoPauser.userSet(true, usable)`), then installs the TUN and its routes
-(`tun.On`). On macOS the first `on` creates the utun; later `off`/`on` pairs keep it (`keepDevice`).
+(`tun.On`). On macOS the helper creates the utun at startup, right after its control socket exists
+(`Tun.Warm`, section 10.2), because creating or destroying a utun drops a USB-tethered Android link;
+`on` then configures it and adds the routes. If that early creation failed, the first `on` creates
+it. Later `off`/`on` pairs keep it (`keepDevice`).
 
 ```json
 { "id": 5, "cmd": "on" }
@@ -1099,10 +1145,15 @@ order); `truncated: true` is added at the top level when a cap was hit.
 
 ### 7.13 `cleanup`
 
-Runs `tun.CleanupStale()`: deletes capture routes left on a surviving `lychee-netd` adapter, macOS scoped
-default routes a crashed run left (`cleanupScoped`), and on Windows restores the weak-host settings a
-crashed run turned off (`restoreStrongHost`). net-merge exposed this as `net-merge cleanup`; `lychee-netd`
-has no command line for it, the channel is the only way.
+Runs `tun.CleanupStale()`: deletes capture routes left on a surviving `lychee-netd` adapter, on Linux
+the source-address rules and table routes a crashed run left (`clearPolicy`: only routes that carry
+the helper's routing protocol `0x6c`, and rules of its exact shape that carry it too on kernels that
+report a rule's protocol, 4.17 and later; see `internal/tun/policy.go`), macOS scoped default routes
+a crashed run left (`cleanupScoped`), and on Windows restores the weak-host settings a crashed run
+turned off (`restoreStrongHost`). Each thing it removed or put back is logged as `cleanup: <item>`,
+which reaches the session as an `info` `log` event (section 8.4). The helper also runs it at every
+start (section 10.2). net-merge exposed this as `net-merge cleanup`; `lychee-netd` has no command
+line for it, the channel is the only way.
 
 ```json
 { "id": 14, "cmd": "cleanup" }
@@ -1428,22 +1479,35 @@ start ─► checks ─► listening ─► session ─► grace ─► exiting
                      └─ startup timeout (30 s, no client) ─► exiting
 ```
 
-Startup, in order (each failure exits with the code of section 2.7 and creates nothing further):
+Startup, in order. Each failure exits with the code of section 2.7. Apart from the single-instance
+lock of step 4 (on macOS the root-only file `/var/run/lychee-netd.lock`, section 10.7), nothing is
+created before step 7; the cleanup in step 6 only removes what an earlier helper left behind or puts
+its settings back (on Windows, looking for the restore file creates the administrators-only
+`%ProgramData%\Lychee` folder when it is missing). A failure in step 7 stops the engine before the
+helper exits.
 
 1. Parse arguments: exactly `serve --control <path>`.
 2. Privilege check: `platform.IsAdmin()` (root, `CAP_NET_ADMIN`, or an elevated token). Without it:
-   exit 3 with `permission_denied` on stderr. On Windows this is the elevated-token check of section 2.4
+   exit 3 with a one-line reason on stderr. On Windows this is the elevated-token check of section 2.4
    rule 7 and its failure is exit 6 (`needs_admin`) instead. The helper never re-launches itself
    elevated.
 3. Self-check of the binary when running as root (section 3.3).
-4. Determine the authorized principal (sections 3.2, 2.4).
-5. Single-instance lock (`platform.SingleInstance`): exit 4 if held, or if a standalone net-merge holds
-   its lock (section 10.7).
-6. `platform.CheckDriver()`: a failure does not exit; it is reported as `capture.available: false`.
-7. Validate the control path, create the directory, handle a stale socket, bind, chmod, chown, listen
-   (sections 2.2 to 2.6).
-8. Start the engine: discovery, `Scheduler`, `Balancer` (`-ipv6 auto`), probes, rescan loop (3 s), tick
-   loop (1 s). Zero adapters is not an error. `tun.New` with `DefaultMTU`; nothing is opened.
+4. Single-instance lock (section 10.7): if a standalone net-merge holds its lock, exit 4 with
+   `another connection-merging tool is running`; then `platform.SingleInstance`, and if another
+   `lychee-netd` holds Lychee's lock, exit 4 with `lychee-netd is already running`.
+5. `platform.CheckDriver()`: a failure does not exit; it is reported as `capture.available: false`.
+6. Start the engine. It first runs `tun.CleanupStale()` (section 7.13) and writes each thing it
+   removed or put back to stderr as `cleanup: <item>`; with the lock held, no other helper's routes or
+   rules can be among them. Then discovery, `Scheduler`, `Balancer` (`-ipv6 auto`), probes, rescan
+   loop (3 s), tick loop (1 s). Zero adapters is not an error. `tun.New` with `DefaultMTU`. The
+   cleanup comes before discovery because on Linux a leftover default route in one of the helper's
+   own tables would make an adapter whose network is gone look connected. The engine starts before
+   the control path exists so that on Windows the first client is not kept waiting between pipe
+   creation and the first accept.
+7. Determine the authorized principal (sections 3.2, 2.4), validate the control path, create the
+   directory, handle a stale socket, bind, chmod, chown, listen (sections 2.2 to 2.6).
+8. macOS, when capture is available: create the utun now (`Tun.Warm`, section 7.5), without routes. A
+   failure is logged as a warning, and the first `on` tries again.
 9. Start the accept loop and the startup timer. Log `listening on <path>` to stderr.
 
 Accept loop:
@@ -1481,13 +1545,26 @@ Client expectations: on an unexpected disconnect, reconnect immediately and then
 grace period has elapsed; then assume the helper exited and launch a new one. Compare `instance` after
 `hello` to decide whether to re-apply settings.
 
+Before it launches a helper, Lychee's client first looks for one that is already running at the fixed
+control paths (macOS `/var/run/lychee-netd/netd.sock`; Linux `$XDG_RUNTIME_DIR/lychee/netd.sock`,
+then `/run/lychee-netd/netd.sock`; Windows `\\.\pipe\lychee-netd-<SID>`, after the server check of
+section 2.4 rule 6) and reattaches to it with `hello`. That needs no prompt, and it is how a Lychee
+restarted after a crash finds the helper still in its grace period. A helper that answers `busy`
+(another client holds its session) is reported as unavailable at once and nothing is launched. A
+helper of another version is told to `quit`, and the client launches its own once that one has gone.
+If a launch still ends in exit 4 with `lychee-netd is already running`, the last session's helper is
+still shutting down: the client keeps trying to reattach every 500 ms, launches once more after that
+helper's control path has gone, and reports the conflict only when the grace period and a 2 s margin
+have passed.
+
 ### 10.4 Shutdown sequence
 
 Triggered by `quit`, SIGTERM, SIGINT, SIGHUP, the grace timer or the startup timer:
 
 1. Stop accepting connections; refuse new ones.
-2. `tun.Close()`: delete the capture routes, remove the adapter (also a kept macOS utun), stop the
-   scoped-route and weak-host bookkeeping, close the userland stack (5 s bound, as today).
+2. `tun.Close()`: delete the capture routes and, on Linux, the source-address rules and their routes,
+   remove the adapter (also a kept macOS utun), stop the scoped-route and weak-host bookkeeping,
+   close the userland stack (5 s bound, as today).
 3. Unix: unlink the socket if `lstat` still shows a socket with the inode created at startup. Windows:
    close all pipe instances.
 4. Close the session's connection (after the `quit` response has been flushed).
@@ -1505,59 +1582,106 @@ If the helper dies without running 10.4 (kill -9, panic, power loss of the proce
   (Linux TUN, macOS utun, Wintun). The machine keeps its normal default route. This is verified by
   net-merge's `scripts/linux-e2e.sh` and `scripts/macos-smoke.sh`, carried over as
   `native/netd/scripts/`, and the helper changes nothing about it.
-- Residue: macOS scoped default routes on primary adapters (`cleanupScoped` removes them at the next
-  `tun.open`, and `cleanup` does so on request); Windows weak-host settings turned off while merging
-  (restored from `lychee-netd-weakhost.txt` at the next start or by `cleanup`); the Unix socket file
-  (handled as stale at the next start, section 2.6).
+- Residue: on Linux the source-address rules at priorities 32700 and 32701 and the default routes
+  copied into tables 52000+ifindex, all marked with routing protocol `0x6c` (section 7.13); macOS
+  scoped default routes on primary adapters; Windows weak-host settings turned off while merging
+  (recorded in `lychee-netd-weakhost.txt`); the Unix socket file (handled as stale at the next
+  start, section 2.6).
+- The next helper start removes or restores all of it except the socket file, before it creates its
+  control path (section 10.2 step 6), and logs each item as `cleanup: <item>` on stderr. `cleanup`
+  does the same on request (section 7.13).
 - The single-instance lock is released by the kernel (abstract socket, flock, mutex).
-- The client sees EOF, cannot reconnect, and after the grace period launches a new helper, which cleans
-  up as part of its first `on`. The client SHOULD show "helper stopped unexpectedly" with a restart
-  action and keep its last 60 s of history (plan section 5).
+- The client sees EOF and cannot reconnect within the grace period. It SHOULD show "helper stopped
+  unexpectedly" with a restart action and keep its last 60 s of history (plan section 5); the helper
+  that the restart launches cleans up as it starts.
 
 ### 10.6 Client launch procedure (informative)
 
 - Linux: spawn the packaged helper (`/usr/lib/lychee/lychee-netd` for deb/rpm, when this user may
   execute it; a copy the user cannot execute is passed over for the one under the app's resources) as
   the user: `/usr/lib/lychee/lychee-netd serve --control $XDG_RUNTIME_DIR/lychee/netd.sock`. Exit 3
-  within a second means no capabilities (an AppImage, or a user outside the `lychee` group): relaunch as
+  before the socket appears (the client waits up to 5 s) means no capabilities (an AppImage, or a user
+  outside the `lychee` group): relaunch as
   `pkexec <abs path> serve --control /run/lychee-netd/netd.sock`, where `pkexec` is `/usr/bin/pkexec`
   or else `/run/wrappers/bin/pkexec` (NixOS), never a lookup on `PATH`; with neither present the launch
-  fails as `not_installed`.
-- macOS: exactly
+  fails as `not_installed`. When the helper lies on a FUSE mount (an AppImage's runtime mounts it as
+  the user without `allow_other`, so root cannot open it and `pkexec` would exit 127 before asking),
+  the client first copies it to `$XDG_RUNTIME_DIR/lychee-helper/lychee-netd-<version>`, or else to
+  `$XDG_CACHE_HOME/lychee/helper` (by default `~/.cache/lychee/helper`), and gives `pkexec` that copy
+  (`src/main/network/merge/linuxStage.ts`). Each part of the directory is created one at a time, never
+  through a symlink, and must belong to root or the user and not be world-writable unless it is sticky;
+  the directory itself belongs to the user, mode `0700`, and is skipped if it is on a FUSE or `noexec`
+  mount. The copy is written under a temporary name opened with `O_EXCL`, renamed into place, and kept
+  only if its SHA-256 equals the bundled helper's and its `version` is Lychee's. The trust model is
+  unchanged (section 3.6). A `pkexec` that still prints `Error accessing …` is reported as
+  `unavailable`, not as a refused password: asking again would not help.
+- macOS: launching never prompts. The client checks the install first (section 3.3): the helper and
+  its parent directories root-owned and not writable by others, else "helper not installed";
+  `lychee-netd version` of the installed copy equal to Lychee's, else "helper out of date"; and
+  `sudo -n -l` for the exact command line, else "helper not installed". Then it runs exactly
   `sudo -n /Library/PrivilegedHelperTools/gg.tame.lychee.netd serve --control /var/run/lychee-netd/netd.sock`.
-  If `sudo -n -l` for that exact command line fails, the helper is not installed or the rule is not the
-  one of section 3.3: offer the one-time setup. Compare `lychee-netd version` of the installed copy (and
-  `helper_version` from `hello`) with the bundled version; a mismatch offers "Update network helper".
-- Windows: before anything else, check that the current user can be elevated as themselves:
-  `CheckTokenMembership` for `BUILTIN\Administrators` (`S-1-5-32-544`) against the process's linked
-  token (`TokenLinkedToken`, the full token of a filtered administrator). If it fails, stop with
-  "Combining connections system-wide needs an administrator account on this PC" and launch nothing.
-  Otherwise run the scheduled task whose action is
-  `%ProgramFiles%\Lychee\helper\lychee-netd.exe serve --control \\.\pipe\lychee-netd-<SID>`
-  (`schtasks /Run`), or `ShellExecute runas` the same command line the first time. Connect to the pipe
-  with retries for up to 30 s (wintun loading and elevation take time), verify the server SID (section
-  2.4 rule 6), then `hello`. After launching, the same situation is recognised by any of: exit code 6; a
-  helper process that is alive while `CreateFile` on the expected pipe name keeps failing with
-  `ERROR_ACCESS_DENIED`; or a server whose token SID is an administrator's other than the current user.
-  All three map to the administrator-account message, never to "helper unavailable" (which is reserved
-  for exit 5 and squatted names).
+  After `hello`, `helper_version` must equal Lychee's version as well. When the user has just
+  switched Combine connections on, "helper not installed" or "out of date" runs the one-time setup of
+  section 3.3 at once (one administrator prompt) and launches again; otherwise the Network page
+  offers "Set up network helper" or "Update network helper". A Lychee that starts with combining
+  saved on never shows the prompt by itself.
+- Windows (shipped builds report "Unsupported here" until the Windows 11 checklist of section 12.7 has
+  passed; `src/main/network/merge/windowsInstall.ts` implements the following): before anything else,
+  check that the current user can be elevated as themselves: `CheckTokenMembership` for
+  `BUILTIN\Administrators` (`S-1-5-32-544`) against the process's linked token (`TokenLinkedToken`, the
+  full token of a filtered administrator). Lychee does the equivalent by reading its own token's
+  groups with `whoami /groups`: a filtered administrator's token lists Administrators as a deny-only
+  group, a standard user's does not list it at all. If it fails, stop with "Combining connections
+  system-wide needs an administrator account on this PC" and launch nothing. The helper runs from
+  `%ProgramFiles%\Lychee Network Helper`, which holds `lychee-netd.exe`, `wintun.dll` and
+  `wintun-LICENSE.txt`, is owned by Administrators, may be changed only by SYSTEM and Administrators,
+  and grants Users read and execute. It lies outside every folder Lychee is installed into, so a Lychee
+  update never writes there; Lychee's uninstaller removes it, with every account's task, in one UAC
+  prompt (`build/installer.nsh`). Each user has a scheduled task `\Lychee\lychee-netd-<SID>` whose
+  action is
+  `"%ProgramFiles%\Lychee Network Helper\lychee-netd.exe" serve --control \\.\pipe\lychee-netd-<SID>`
+  with `RunLevel HighestAvailable`. It has no triggers: it never starts at sign-in and is not restarted
+  when the helper exits; Lychee starts it with `schtasks /Run`, which needs no prompt. Before every
+  start, without elevation, the client checks the folder's and files' owner and access entries, the
+  SHA-256 of `lychee-netd.exe` and `wintun.dll` against the hashes recorded in the build
+  (`out/main/netd-helper.json` in `app.asar`), and that the registered task is the one Lychee would
+  register. A missing or unreadable install is "helper not installed" and a different hash or task is
+  "helper out of date"; either offers one UAC prompt that runs the elevated install: stop the helper
+  running from the folder, copy the three files into the folder while only SYSTEM and Administrators
+  can open it, check the copies' hashes and WireGuard LLC's signature on `wintun.dll`, grant Users read
+  and execute, register the task and read it back. A check that cannot run at all (PowerShell blocked,
+  Constrained Language Mode, `schtasks` failing) is reported as unavailable ("the network helper's
+  setup cannot be checked") and never answered with a UAC prompt. Connect to the pipe with retries for
+  up to 30 s (wintun loading and elevation take time), verify the server SID (section 2.4 rule 6) and
+  that the server runs the installed `lychee-netd.exe`, then `hello`. After launching, the same
+  situation is recognised by any of: exit code 6; a helper process that is alive while `CreateFile` on
+  the expected pipe name keeps failing with `ERROR_ACCESS_DENIED`; or a server whose token SID is an
+  administrator's other than the current user. All three map to the administrator-account message,
+  never to "helper unavailable" (which is reserved for exit 5 and squatted names). **Not met yet:**
+  the first two are, but Lychee reports a server whose SID is not the current user's as unavailable
+  ("the network helper could not be verified", `tryConnect` in `mergeController.ts`), as rule 6 does
+  for a squatted name. Since Lychee launches nothing for an account that is not an administrator, a
+  credential prompt cannot start such a helper for a standard user; the Windows checklist decides
+  whether the third case still needs the administrator-account message.
 - After `hello`: `subscribe`, `status`, then re-apply persisted settings in this order: `set_ipv6`,
   `set_autopause`, `exclude` for each persisted name present in `adapters`, `set_weight` for each
   persisted override, and finally `on` only if the user's persisted choice is on and the client decides
   to auto-start merging. The helper never turns merging on by itself.
-- Stopping: send `quit` and wait for the connection to close. That is the only stop the client has
-  for a root helper. Killing the process the client spawned does not stop it: `osascript` is not the
-  parent of the privileged shell it starts, and `pkexec` execs the helper in place, so the pid the
-  client holds belongs to a root process that an unprivileged Lychee cannot signal. A root helper whose
-  client goes away without `quit` (Lychee killed, crashed, or its `kill()` of `osascript`/`pkexec`)
-  exits on its own 10 s later, when the grace period of section 10.3 runs out. Only a helper running as
-  the user (the Linux capabilities path) is actually stopped by the client's `kill()`.
+- Stopping: send `quit` and wait for the connection to close. That is the only stop the client can
+  rely on for a root or elevated helper. Killing the process the client spawned does not stop it:
+  `pkexec`, for example, execs the helper in place, so the pid the client holds belongs to a root
+  process that an unprivileged Lychee cannot signal, and a helper the client reattached to or the
+  Windows task started is not its child at all. A root helper whose client goes away without `quit`
+  (Lychee killed or crashed) exits on its own 10 s later, when the grace period of section 10.3 runs
+  out. Only a helper running as the user (the Linux capabilities path) is actually stopped by the
+  client's `kill()`.
 
 ### 10.7 Coexistence with a standalone net-merge install
 
 - `lychee-netd` holds its own single-instance lock (`platform.SingleInstance`): the abstract Unix socket
   `@lychee-netd` on Linux, a flock on `/var/run/lychee-netd.lock` on macOS, the `Global\lychee-netd`
-  mutex on Windows. A second `lychee-netd` fails with exit 4.
+  mutex on Windows. A second `lychee-netd` fails with exit 4 and `lychee-netd is already running` on
+  stderr.
 - Before taking its lock the helper probes net-merge's lock names (`@net-merge`,
   `/var/run/net-merge.lock`, `Global\net-merge`: the `InstanceRunning` checks of net-merge's
   `internal/platform`, kept for this purpose). If one is held, the helper exits 4 with
@@ -1585,8 +1709,12 @@ security). Every line is a MUST unless marked otherwise.
       exit 3 before any filesystem change.
 - [ ] Directory and socket checks use `lstat`; a symlink anywhere at the control path or its directory
       is a refusal.
-- [ ] Root case: directory chain root-owned, no group/world write, verified on both the given and the
-      symlink-resolved path (`/var` is a symlink on macOS).
+- [ ] Root case: every directory above the control directory is root-owned and not world-writable.
+      Linux: no group write either. macOS: checked on the symlink-resolved chain (`/private/var/run`
+      up to `/`, because `/var` is a symlink), every part a real directory, group write allowed only
+      for gid 0 or 1 because stock `/private/var/run` is `root:daemon` `0775`
+      (`platform.RootOnlyRunDir`). The control directory itself is root-owned with no group or world
+      write.
 - [ ] User case: `$XDG_RUNTIME_DIR` and the socket directory are owned by the uid and have no
       group/world bits.
 - [ ] Stale socket: unlinked only if `S_IFSOCK`, owned by the expected owner, and `connect()` gives
@@ -1616,28 +1744,48 @@ security). Every line is a MUST unless marked otherwise.
 **macOS privileged install (S2)**
 
 - [ ] Sudoers file `/etc/sudoers.d/lychee-netd`, mode `0440`, owned by `root:wheel`, exactly the two
-      lines of section 3.3 (comment plus one rule), validated with `visudo -cf` on a temporary file
-      before `rename`, read back and byte-compared by the setup step after the rename.
+      lines of section 3.3 (comment plus one rule), written in the setup's one administrator prompt:
+      validated with `visudo -cf` on a temporary file before `rename`, then compared byte for byte
+      (`cmp`) with a fresh copy of the expected content and its owner and mode checked with `stat`;
+      any difference deletes the rule and fails the setup.
 - [ ] The rule names `/Library/PrivilegedHelperTools/gg.tame.lychee.netd` with the exact argument vector
       `serve --control /var/run/lychee-netd/netd.sock`: no wildcards, no trailing `*`, no `""`
       empty-arguments variant, no `SETENV`, no second rule.
 - [ ] Lychee launches exactly
       `sudo -n /Library/PrivilegedHelperTools/gg.tame.lychee.netd serve --control /var/run/lychee-netd/netd.sock`
       and checks `sudo -n -l` with that exact command line before every launch; anything else is "helper
-      not installed".
-- [ ] The binary is copied with `copyRootOwned` semantics (root-owned parents verified, temp file,
-      `chown 0:0`, `0755`, rename).
+      not installed". A launch never prompts: the setup prompt appears only when the user switches
+      combining on or chooses Set up or Update network helper.
+- [ ] The binary is copied root-owned: `/Library` and `/Library/PrivilegedHelperTools` verified
+      root-owned with no group or world write, `cp -X` to a temporary file, its quarantine attribute
+      deleted, `chown root:wheel`, `0755`, rename.
 - [ ] The helper's runtime self-check refuses a non-root-owned binary or a non-root-writable parent.
-- [ ] Uninstall removes the rule, the binary and `/var/run/lychee-netd`.
+- [ ] Remove network helper sends `quit`, then removes the rule first, then the binary, the lock file
+      and `/var/run/lychee-netd`, in one administrator prompt.
 - [ ] The install step verifies the helper it copies (SHA-256 against a hash embedded in the Lychee
       build, or the code signature once signing lands) and the plan's note about the window before
-      that verification is acknowledged in the review.
+      that verification is acknowledged in the review. **Not met on macOS yet:** the setup copies the
+      bundled helper without a hash check, because osx-sign re-signs it after the build records its
+      hash; until Developer ID signing it trusts the bundle as it is when the user approves the
+      prompt (section 3.6).
 
 **Windows privileged install**
 
-- [ ] The scheduled task's action is the copy under `%ProgramFiles%\Lychee\helper`, never a path under
-      `%LOCALAPPDATA%`; the elevated copy step verifies the folder ACL (write only for SYSTEM and
-      Administrators) and the helper's signature or SHA-256 before registering or starting the task.
+- [ ] The scheduled task's action is the copy in `%ProgramFiles%\Lychee Network Helper`, never a path
+      under `%LOCALAPPDATA%`. The folder and its files are owned by Administrators, writable only by
+      SYSTEM and Administrators, and readable and executable by Users, so Lychee's unelevated process
+      can check them. The elevated install verifies that ACL and the copies' SHA-256 (against the
+      hashes in the build's `app.asar`) before it registers the task, and reads the task back. A
+      signed helper would need an Authenticode check instead, which does not exist yet: the package
+      check refuses a signed `lychee-netd.exe`.
+- [ ] The task is `\Lychee\lychee-netd-<SID>`, one per user, with no triggers and no restart
+      settings: it starts only on `schtasks /Run`, never at sign-in.
+- [ ] Before every start Lychee repeats the ACL, hash and task checks without elevation; a check that
+      cannot run is reported and never answered with a UAC prompt.
+- [ ] `lychee-netd.exe` is a GUI-subsystem program (`-H windowsgui`), so the task opens no console
+      window.
+- [ ] Lychee's uninstaller removes every account's task and the folder, taking the folder's location
+      from HKLM (`ProgramW6432Dir`), not from an environment variable the user controls.
 - [ ] `wintun.dll` is the unmodified WireGuard LLC-signed file, verified as `scripts/fetch-wintun.mjs`
       does (pinned SHA-256 and Authenticode signer).
 - [ ] `serve` checks at start that its token is elevated and a member of Administrators and exits 6
@@ -1646,7 +1794,8 @@ security). Every line is a MUST unless marked otherwise.
 - [ ] The client checks Administrators membership on the linked token before launching, and maps exit 6,
       an `ERROR_ACCESS_DENIED` pipe with a live helper, and a server SID of another administrator to
       "Combining connections system-wide needs an administrator account on this PC", never to "helper
-      unavailable".
+      unavailable". **Not met yet** for a server SID of another administrator, which Lychee reports as
+      unavailable, like a squatted name (section 10.6).
 
 **Protocol**
 
@@ -1670,8 +1819,11 @@ security). Every line is a MUST unless marked otherwise.
       `-weight`, `-mtu` or `-pprof` flag and no subcommand other than `serve` and `version`.
 - [ ] System tools are run by absolute path with constant or discovery-derived arguments.
 - [ ] The helper never re-launches itself elevated and never writes outside the control directory,
-      except the Windows weak-host restore file `lychee-netd-weakhost.txt` in its own temp directory
+      except the Windows weak-host restore file `lychee-netd-weakhost.txt` in `%ProgramData%\Lychee`,
+      a folder the helper keeps owned by Administrators and open only to SYSTEM and Administrators
       (section 10.5).
+- [ ] At every start, with the lock held and before the control path exists, the helper removes
+      what a crashed helper left (section 10.5) and logs each item.
 - [ ] No marker files or status file exist; net-merge's lock names are probed first (exit 4) and the
       single-instance lock is taken.
 - [ ] Startup timeout and grace period exits are tested, so an orphaned helper never lingers.
@@ -1793,6 +1945,9 @@ builds on; privileged tests are gated behind the existing e2e scripts.
 | `TestStaleSocketReplaced`                                                      | all Unix                | a dead socket at the path is unlinked and replaced                                                                                                                                                                                                                    |
 | `TestLiveSocketRefused`                                                        | all Unix                | a listening socket at the path: exit 4, not unlinked                                                                                                                                                                                                                  |
 | `TestRootRequiresFixedPath`                                                    | Linux, macOS, root only | `--control /tmp/x.sock` as root: exit 3                                                                                                                                                                                                                               |
+| `TestRootOnlyRunDir*`, `TestRunDirRootOnlyRule`                                | macOS                   | stock `/private/var/run` (`root:daemon` `0775`) passes the chain check of section 2.3 rule 2 while `RootOnly` refuses it; a user-owned directory, a symlink in the chain, world write and group write for another gid are refused                                     |
+| `TestDarwinListenWithoutRootPassesRunDirCheck`                                 | macOS                   | an unprivileged `Listen` gets past the chain check and fails only on creating or changing `/var/run/lychee-netd`                                                                                                                                                      |
+| `TestDarwinListenAsRoot`, `TestDarwinPrepareRunDirAsRoot`                      | macOS, root only        | the real control directory is created or reset to `root:wheel` `0755`, a symlink or a directory root does not own is refused, and the socket is `0600` owned by `SUDO_UID`                                                                                            |
 | `TestXDGRuntimeDirChecks`                                                      | Linux                   | unset, relative, wrong owner, `0755`: exit 3                                                                                                                                                                                                                          |
 | `TestSelfCheck`                                                                | macOS, Linux root       | a copy of the test binary in a user-writable directory fails the self-check                                                                                                                                                                                           |
 | `TestPipeFirstInstance`                                                        | Windows                 | pre-create the pipe name: helper exits 5                                                                                                                                                                                                                              |
@@ -1805,22 +1960,62 @@ builds on; privileged tests are gated behind the existing e2e scripts.
 
 ### 12.7 End-to-end and manual
 
-- `native/netd/scripts/linux-e2e.sh` gains a helper run: start `sudo lychee-netd serve --control
-/run/lychee-netd/netd.sock` with `SUDO_UID` set to the test user; a small Go or Python client
-  running as that user does `hello`, `subscribe`, `on`; verify traffic uses both uplinks as the existing
-  test does; `kill -9` the helper; verify routes are gone and the socket is stale; start again; verify
-  the stale socket was replaced; `quit`; verify exit 0 and no socket.
-- `native/netd/scripts/macos-smoke.sh`: the same with `sudo -n` through a temporary sudoers file written
-  exactly as section 3.3; verify `visudo -cf` passes, that `sudo -n -l` accepts exactly the launch
-  command line and refuses `version`, a different control path and a trailing argument; verify a second
-  user account (created for the test or documented as manual) gets EOF without bytes.
-- Windows manual checklist: squat the pipe from a second account and verify exit 5 and the client's
-  "helper unavailable"; connect from a second account and verify the rejection is logged; verify the
-  task's action path and the folder ACL. Standard-account check: sign in as a standard
-  (non-administrator) user, enable merging, answer the UAC credential prompt as an administrator, and
-  verify that Lychee shows "Combining connections system-wide needs an administrator account on this
-  PC" (not "helper unavailable"), that no pipe named for the standard user's SID exists, that a helper
-  started by the task, if any, exited 6, and that no `lychee-netd` adapter was created.
+- `native/netd/scripts/linux-e2e.sh` needs a machine with two hardware or virtio NICs, each with its
+  own default route (for example a VM with two virtio-net NICs on separate NAT networks): discovery
+  takes only adapters with a hardware device and a default route, so a veth pair cannot stand in for
+  the second uplink. Run it as a normal user with passwordless sudo, not under sudo. It installs a
+  root-owned copy of the helper, starts `sudo lychee-netd serve --control /run/lychee-netd/netd.sock`
+  (sudo sets `SUDO_UID` to the test user), and drives it with `scripts/smokeclient.go` running as that
+  user: `hello`, `subscribe`, `list_adapters`, `on`. It asserts that a `stats` event since `on` has
+  `adapters_usable` ≥ 2 and autopause `armed`, and that during 20 parallel downloads through the TUN
+  every adapter's `total_flows` grows and its `link_in_bps` is above 0, and each NIC receives more than
+  1 MB. It also checks the TUN, its MTU, the capture routes and rule 32700 while merging; `off`;
+  `kill -9` of the helper, after which the routes are gone and the socket is stale; a restart, which
+  replaces the stale socket and logs the rules and routes it removed; `cleanup`, `on` and `quit`,
+  then exit 0 and no socket; and that no policy rule or route is left after `off`, the restart or
+  `quit`. `LYCHEE_SMOKE_SINGLE_NIC=1` skips the two-uplink checks and nothing else, for a one-NIC CI
+  runner.
+- `native/netd/scripts/macos-smoke.sh`: the same with `sudo -n` through the root-owned copy and the
+  sudoers rule written exactly as section 3.3 (an installed helper and rule are set aside and put back
+  afterwards); verify `visudo -cf` passes, that `sudo -n -l` accepts exactly the launch command line
+  and refuses `version`, a different control path and a trailing argument; verify a second user account
+  (created for the test or documented as manual) gets EOF without bytes.
+- `e2e/netdReal.spec.ts` (opt-in with `LYCHEE_E2E_REAL_NETD=1`; preconditions in
+  `e2e/netd/README.md`) drives the real helper through Lychee's own `NativeLauncher`,
+  `MergeController` and `NetdClient` and reads the TUN and its routes from the OS. Linux: the `pkexec`
+  launch (through a shim that runs `sudo` with `PKEXEC_UID` set), `kill -9` followed by Repair
+  network, capability mode, an AppImage's staged copy, and reattaching after the controller's
+  connection is cut. macOS: the setup (through `sudo` instead of the administrator prompt), the
+  `sudo -n` launch, reattaching, and the removal.
+- Windows manual checklist, on Windows 11 x64 with UAC on, an administrator and a standard account,
+  and two real uplinks. Windows combining stays off in shipped builds until it has passed.
+  - Squat the pipe from a second account and verify exit 5 and the client's "helper unavailable";
+    connect from a second account and verify the rejection is logged.
+  - Standard-account check: sign in as a standard (non-administrator) user and switch combining on;
+    verify that Lychee shows "Combining connections system-wide needs an administrator account on
+    this PC" (not "helper unavailable") without a UAC prompt, that no pipe named for the standard
+    user's SID exists, and that no `lychee-netd` adapter was created. A helper started under a
+    filtered token exits 6.
+  - The install: one UAC prompt; `%ProgramFiles%\Lychee Network Helper` is owned by Administrators,
+    only SYSTEM and Administrators may change it or its files, and Users may read and run them; the
+    task `\Lychee\lychee-netd-<SID>` exists once per account, has no triggers, never starts at
+    sign-in, starts on `schtasks /Run` and is not restarted after the helper exits; its action is the
+    helper in that folder. Quitting and relaunching Lychee shows no prompt.
+  - No console window appears when the task starts the helper, and merging keeps running.
+  - Weak host: with `weakhostsend=enabled` on a real adapter, `on` logs that weak host send and
+    forwarding were turned off for it and `off` puts the setting back; `lychee-netd.exe` starts no
+    `powershell.exe` (Process Monitor).
+  - Planted modules: modules that export `Get-NetIPInterface` or `Start-Process` in the user's
+    `Documents\WindowsPowerShell\Modules` are never loaded during the install, a launch or `on`.
+  - An install killed after the copy is reported as not installed and the next one repairs it; with
+    Windows PowerShell in Constrained Language Mode, Lychee says "the network helper's setup cannot be
+    checked" and does not prompt.
+  - Uninstalling Lychee removes the folder and every account's task, whether the uninstaller starts
+    32-bit or 64-bit PowerShell, and only `%ProgramFiles%\Lychee Network Helper` even when the user's
+    `ProgramW6432` variable points elsewhere.
+  - `.github/workflows/netd-windows.yml` covers what a runner can: the Go tests, the install, a launch
+    from a filtered token and the removal (`scripts/netd-windows-ci.mts`), and the single-NIC
+    `windows-smoke.ps1`. It cannot show a UAC prompt.
 - Lychee's fake netd for its e2e suite (plan L-3, `LYCHEE_E2E_NETD`) MUST speak exactly the frames in
   Appendix B so both implementations are tested against the same transcript.
 
