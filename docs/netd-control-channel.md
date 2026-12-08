@@ -1479,10 +1479,12 @@ start ─► checks ─► listening ─► session ─► grace ─► exiting
                      └─ startup timeout (30 s, no client) ─► exiting
 ```
 
-Startup, in order. Each failure exits with the code of section 2.7. Nothing is created before step 7;
-the cleanup in step 6 only removes what an earlier helper left behind or puts its settings back (on
-Windows, looking for the restore file creates the administrators-only `%ProgramData%\Lychee` folder
-when it is missing). A failure in step 7 stops the engine before the helper exits.
+Startup, in order. Each failure exits with the code of section 2.7. Apart from the single-instance
+lock of step 4 (on macOS the root-only file `/var/run/lychee-netd.lock`, section 10.7), nothing is
+created before step 7; the cleanup in step 6 only removes what an earlier helper left behind or puts
+its settings back (on Windows, looking for the restore file creates the administrators-only
+`%ProgramData%\Lychee` folder when it is missing). A failure in step 7 stops the engine before the
+helper exits.
 
 1. Parse arguments: exactly `serve --control <path>`.
 2. Privilege check: `platform.IsAdmin()` (root, `CAP_NET_ADMIN`, or an elevated token). Without it:
@@ -1655,7 +1657,12 @@ If the helper dies without running 10.4 (kill -9, panic, power loss of the proce
   situation is recognised by any of: exit code 6; a helper process that is alive while `CreateFile` on
   the expected pipe name keeps failing with `ERROR_ACCESS_DENIED`; or a server whose token SID is an
   administrator's other than the current user. All three map to the administrator-account message,
-  never to "helper unavailable" (which is reserved for exit 5 and squatted names).
+  never to "helper unavailable" (which is reserved for exit 5 and squatted names). **Not met yet:**
+  the first two are, but Lychee reports a server whose SID is not the current user's as unavailable
+  ("the network helper could not be verified", `tryConnect` in `mergeController.ts`), as rule 6 does
+  for a squatted name. Since Lychee launches nothing for an account that is not an administrator, a
+  credential prompt cannot start such a helper for a standard user; the Windows checklist decides
+  whether the third case still needs the administrator-account message.
 - After `hello`: `subscribe`, `status`, then re-apply persisted settings in this order: `set_ipv6`,
   `set_autopause`, `exclude` for each persisted name present in `adapters`, `set_weight` for each
   persisted override, and finally `on` only if the user's persisted choice is on and the client decides
@@ -1787,7 +1794,8 @@ security). Every line is a MUST unless marked otherwise.
 - [ ] The client checks Administrators membership on the linked token before launching, and maps exit 6,
       an `ERROR_ACCESS_DENIED` pipe with a live helper, and a server SID of another administrator to
       "Combining connections system-wide needs an administrator account on this PC", never to "helper
-      unavailable".
+      unavailable". **Not met yet** for a server SID of another administrator, which Lychee reports as
+      unavailable, like a squatted name (section 10.6).
 
 **Protocol**
 
