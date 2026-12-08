@@ -6,28 +6,12 @@ beforePack: scripts/before-pack.mjs
 afterPack: scripts/after-pack.mjs
 directories:
   buildResources: build
-files:
-  - '!**/.vscode/*'
-  - '!src/*'
-  - '!electron.vite.config.{js,ts,mjs,cjs}'
-  - '!{.eslintcache,eslint.config.mjs,.prettierignore,.prettierrc.yaml,dev-app-update.yml,CHANGELOG.md,README.md}'
-  - '!{.env,.env.*,.npmrc,pnpm-lock.yaml}'
-  # koffi ships prebuilds for every OS; it's loaded on Linux and macOS (network/deviceBinding.ts)
-  # and on Windows (network/deviceBinding.ts, download/sparseFile.ts, network/merge/windowsPipe.ts).
-  # The win, mac and linux sections below narrow this to the package's own architecture, and
-  # scripts/check-torrent-package.mjs checks that each package holds its own prebuild and no other.
-  - '!node_modules/koffi/{src,vendor,doc}/**'
-  - '!node_modules/koffi/build/koffi/!(linux_x64|linux_arm64|win32_x64|win32_arm64|darwin_x64|darwin_arm64)/**'
-  # Lychee uses TCP peers only. simple-peer is patched to use browser globals instead of loading
-  # the native WebRTC polyfill; don't ship unused host-platform binaries in cross-platform builds.
-  - '!node_modules/node-datachannel/**'
-  - '!node_modules/webrtc-polyfill/**'
-  - '!{tsconfig.json,tsconfig.node.json,tsconfig.web.json}'
-  - '!native/**'
-  # The Playwright suite and its config are development-only (e2e/netd/ holds the fake network
-  # helper the tests talk to); nothing in the app loads them.
-  - '!e2e/**'
-  - '!{playwright.config.ts,tsconfig.e2e.json}'
+# No top-level `files`: the app's file list is under win, mac and linux, because each package keeps
+# only its own koffi prebuild. electron-builder doesn't merge a platform's `files` into a top-level
+# list. It copies the app once for each list and applies its default exclusions to only one, so the
+# other copy ships the whole project (src/, e2e/, native/, earlier builds in dist/). The three lists
+# must stay the same but for their koffi line: scripts/check-torrent-package.mjs fails the package
+# if they don't, or if there's a top-level list again.
 asarUnpack:
   - resources/**
 # Third-party credits (see NOTICE), copied next to app.asar in every build's resources folder.
@@ -39,8 +23,30 @@ extraResources:
   - from: build/licenses/lightning-LICENSE.txt
     to: licenses/lightning-LICENSE.txt
 win:
+  # The app's files. mac and linux repeat this list with their own koffi line (see the note above
+  # asarUnpack).
   files:
+    - '!**/.vscode/*'
+    - '!src/*'
+    - '!electron.vite.config.{js,ts,mjs,cjs}'
+    - '!{.eslintcache,eslint.config.mjs,.prettierignore,.prettierrc.yaml,dev-app-update.yml,CHANGELOG.md,README.md}'
+    - '!{.env,.env.*,.npmrc,pnpm-lock.yaml}'
+    # koffi ships prebuilds for every OS; it's loaded on Linux and macOS (network/deviceBinding.ts)
+    # and on Windows (network/deviceBinding.ts, download/sparseFile.ts, network/merge/windowsPipe.ts).
+    # Each package keeps only the prebuild for its own OS and architecture, and
+    # scripts/check-torrent-package.mjs checks that it holds that one and no other.
+    - '!node_modules/koffi/{src,vendor,doc}/**'
     - '!node_modules/koffi/build/koffi/!(win32_${arch})/**'
+    # Lychee uses TCP peers only. simple-peer is patched to use browser globals instead of loading
+    # the native WebRTC polyfill; don't ship unused host-platform binaries in cross-platform builds.
+    - '!node_modules/node-datachannel/**'
+    - '!node_modules/webrtc-polyfill/**'
+    - '!{tsconfig.json,tsconfig.node.json,tsconfig.web.json}'
+    - '!native/**'
+    # The Playwright suite and its config are development-only (e2e/netd/ holds the fake network
+    # helper the tests talk to); nothing in the app loads them.
+    - '!e2e/**'
+    - '!{playwright.config.ts,tsconfig.e2e.json}'
   # Wintun (wintun.dll) ships only in Windows builds, and its license must ship with it.
   # electron-builder adds this to the top-level extraResources above.
   extraResources:
@@ -67,8 +73,21 @@ nsis:
   uninstallDisplayName: ${productName}
   createDesktopShortcut: always
 mac:
+  # win.files, with macOS's koffi prebuild.
   files:
+    - '!**/.vscode/*'
+    - '!src/*'
+    - '!electron.vite.config.{js,ts,mjs,cjs}'
+    - '!{.eslintcache,eslint.config.mjs,.prettierignore,.prettierrc.yaml,dev-app-update.yml,CHANGELOG.md,README.md}'
+    - '!{.env,.env.*,.npmrc,pnpm-lock.yaml}'
+    - '!node_modules/koffi/{src,vendor,doc}/**'
     - '!node_modules/koffi/build/koffi/!(darwin_${arch})/**'
+    - '!node_modules/node-datachannel/**'
+    - '!node_modules/webrtc-polyfill/**'
+    - '!{tsconfig.json,tsconfig.node.json,tsconfig.web.json}'
+    - '!native/**'
+    - '!e2e/**'
+    - '!{playwright.config.ts,tsconfig.e2e.json}'
   # Only the zips go by this name: the dmg has its own (dmg.artifactName).
   artifactName: ${name}-${version}-${arch}-mac.${ext}
   extraResources:
@@ -112,8 +131,21 @@ mac:
 dmg:
   artifactName: ${name}-${version}-${arch}.${ext}
 linux:
+  # win.files, with Linux's koffi prebuild.
   files:
+    - '!**/.vscode/*'
+    - '!src/*'
+    - '!electron.vite.config.{js,ts,mjs,cjs}'
+    - '!{.eslintcache,eslint.config.mjs,.prettierignore,.prettierrc.yaml,dev-app-update.yml,CHANGELOG.md,README.md}'
+    - '!{.env,.env.*,.npmrc,pnpm-lock.yaml}'
+    - '!node_modules/koffi/{src,vendor,doc}/**'
     - '!node_modules/koffi/build/koffi/!(linux_${arch})/**'
+    - '!node_modules/node-datachannel/**'
+    - '!node_modules/webrtc-polyfill/**'
+    - '!{tsconfig.json,tsconfig.node.json,tsconfig.web.json}'
+    - '!native/**'
+    - '!e2e/**'
+    - '!{playwright.config.ts,tsconfig.e2e.json}'
   extraResources:
     - from: build/netd/linux-${arch}
       to: helper

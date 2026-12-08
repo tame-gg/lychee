@@ -6,11 +6,13 @@ import { Arch } from 'electron-builder'
 // Check the actual archive, including entries marked as unpacked. A cross-platform build must
 // never ship the host's unused WebRTC native binary (rc.12 shipped a macOS binary on Windows).
 export default async function checkTorrentPackage(context) {
+  checkFileLists(context.packager.config)
   const resources = context.packager.getResourcesDir(context.appOutDir)
   // listPackage joins entries with the host's separator; compare them with forward slashes.
   const entries = listPackage(join(resources, 'app.asar')).map((entry) =>
     entry.replaceAll('\\', '/')
   )
+  checkDevelopmentFiles(entries)
   const unused = entries.filter((entry) =>
     /\/node_modules\/(node-datachannel|webrtc-polyfill)(\/|$)/.test(entry)
   )
@@ -18,6 +20,48 @@ export default async function checkTorrentPackage(context) {
     throw new Error(`Unused WebRTC dependencies in packaged app: ${unused.join(', ')}`)
   }
   checkKoffi(context, resources, entries)
+}
+
+// electron-builder.yml lists the app's files under win, mac and linux, with no top-level list
+// (see the note above its asarUnpack). The three lists may differ only in their koffi line, so a
+// change made to one of them can't go unnoticed until another platform's release build.
+const KOFFI_PREBUILD_FILTER =
+  /^!node_modules\/koffi\/build\/koffi\/!\([a-z0-9]+_\$\{arch\}\)\/\*\*$/
+
+function checkFileLists(config) {
+  if (config.files?.length) {
+    throw new Error(
+      'electron-builder.yml has a top-level files list as well as the platform ones, which makes' +
+        ' electron-builder package the whole project (see the note above its asarUnpack)'
+    )
+  }
+  const [win, ...others] = ['win', 'mac', 'linux'].map((platform) =>
+    JSON.stringify(
+      [config[platform]?.files ?? []]
+        .flat()
+        .filter((pattern) => !KOFFI_PREBUILD_FILTER.test(pattern))
+    )
+  )
+  if (others.some((list) => list !== win)) {
+    throw new Error(
+      "electron-builder.yml's win, mac and linux files lists differ in more than koffi"
+    )
+  }
+}
+
+// Files the app never loads. One of these at the archive's top level means the package was copied
+// from the whole project rather than through electron-builder.yml's file list. .env and .npmrc can
+// hold secrets.
+const DEVELOPMENT_FILES = /^\/(src|e2e|native|dist|\.github|\.vscode|\.env(\..*)?|\.npmrc)(\/|$)/
+
+function checkDevelopmentFiles(entries) {
+  const packaged = new Set()
+  for (const entry of entries) {
+    if (DEVELOPMENT_FILES.test(entry)) packaged.add(entry.split('/')[1])
+  }
+  if (packaged.size) {
+    throw new Error(`Packaged app holds development files: ${[...packaged].join(', ')}`)
+  }
 }
 
 // koffi pins Lychee's connections to their networks (src/main/network/deviceBinding.ts), so each
