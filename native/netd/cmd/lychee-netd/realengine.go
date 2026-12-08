@@ -7,6 +7,7 @@ import (
 
 	"github.com/tame-gg/lychee/native/netd/internal/control"
 	"github.com/tame-gg/lychee/native/netd/internal/engine"
+	"github.com/tame-gg/lychee/native/netd/internal/logx"
 	"github.com/tame-gg/lychee/native/netd/internal/nics"
 	"github.com/tame-gg/lychee/native/netd/internal/tun"
 )
@@ -56,6 +57,12 @@ func (e *realEngine) start() {
 	go e.sched.RunProbes(e.stop)
 	go e.rescanLoop()
 	go e.tickLoop()
+}
+
+func (e *realEngine) warm() {
+	if err := e.t.Warm(); err != nil {
+		logx.Printf("warning: could not create the capture adapter at startup: %v\n", err)
+	}
 }
 
 func (e *realEngine) close() {

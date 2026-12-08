@@ -62,20 +62,22 @@ func serve(args []string) int {
 		capture.Available = false
 		capture.Error = err.Error()
 	}
+	keepAdapter := runtime.GOOS == "darwin"
+
+	eng := newRealEngine()
+	eng.start()
 
 	tr, code, err := control.Listen(*controlPath)
 	if err != nil {
+		eng.close()
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return code
 	}
 	defer tr.Close()
-
-	eng := newRealEngine()
-	eng.start()
 	defer eng.close()
 
 	caps := []string{"link_counters"}
-	if runtime.GOOS == "darwin" {
+	if keepAdapter {
 		caps = append(caps, "keep_adapter_on_off")
 	}
 
@@ -92,6 +94,10 @@ func serve(args []string) int {
 	})
 
 	logx.SetOutput(&logSink{w: os.Stderr, srv: srv})
+
+	if keepAdapter && capture.Available {
+		eng.warm()
+	}
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
