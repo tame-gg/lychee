@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -52,8 +53,8 @@ func startPolicySync() error {
 	return first
 }
 
-// clearPolicy stops the sync and removes every rule and route that matches
-// ours, including those a crashed helper left behind.
+// clearPolicy stops the sync and removes every rule and route that is ours,
+// including those a crashed helper left behind.
 func clearPolicy() {
 	policy.mu.Lock()
 	defer policy.mu.Unlock()
@@ -61,8 +62,8 @@ func clearPolicy() {
 		close(policy.stop)
 		policy.stop = nil
 	}
-	rules, routes, _ := readPolicy()
-	applyPolicy(nil, rules, nil, routes)
+	k, _ := readPolicy()
+	applyPolicy(nil, k.rules, nil, k.routes)
 }
 
 // syncPolicy diffs the plan against the rules and routes in the kernel, not
@@ -74,19 +75,44 @@ func syncPolicy(stop chan struct{}) error {
 	if err != nil {
 		return err
 	}
-	wantRules, wantRoutes := planPolicy(adapters)
 	policy.mu.Lock()
 	defer policy.mu.Unlock()
 	if policy.stop != stop {
 		return nil
 	}
-	haveRules, haveRoutes, err := readPolicy()
+	k, err := readPolicy()
 	if err != nil {
 		return err
 	}
-	addRules, delRules := diffPolicy(haveRules, wantRules)
-	addRoutes, delRoutes := diffPolicy(haveRoutes, wantRoutes)
-	return applyPolicy(addRules, delRules, addRoutes, delRoutes)
+	var errs []error
+	for _, v6 := range []bool{false, true} {
+		if !k.noRules[v6] {
+			continue
+		}
+		used := false
+		for i := range adapters {
+			if v6 {
+				used = used || adapters[i].Gateway6.IsValid()
+				adapters[i].Gateway6 = netip.Addr{}
+			} else {
+				used = used || adapters[i].Gateway4.IsValid()
+				adapters[i].Gateway4 = netip.Addr{}
+			}
+		}
+		if used {
+			errs = append(errs, fmt.Errorf("this kernel has no %s policy routing", policyFamilyName(v6)))
+		}
+	}
+	wantRules, wantRoutes, skipped := planPolicy(adapters, k.busy)
+	for _, s := range skipped {
+		errs = append(errs, fmt.Errorf("%s table %d is in use by another program", policyFamilyName(s.V6), s.Table))
+	}
+	addRules, delRules := diffPolicy(k.rules, wantRules)
+	addRoutes, delRoutes := diffPolicy(k.routes, wantRoutes)
+	if err := applyPolicy(addRules, delRules, addRoutes, delRoutes); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // policyAdapters lists every up adapter that has a default route in the main
@@ -170,42 +196,69 @@ func policyAdapters() ([]policyAdapter, error) {
 	return out, nil
 }
 
-// readPolicy returns the rules and routes in the kernel that match ours:
-// rule 32700 from all to main with suppress_prefixlength 1, rule 32701 from
-// one address to a table in our range, and any default route in our range.
-// On an error it still returns what it read, so a cleanup can remove that
-// much.
-func readPolicy() (rules []policyRule, routes []policyRoute, err error) {
+// policyKernel is what readPolicy found in the kernel.
+type policyKernel struct {
+	rules  []policyRule
+	routes []policyRoute
+	// busy holds the tables in our range that another program's rule or
+	// route uses. The plan leaves them alone, so a route is never added
+	// where that program's rule would pick it up.
+	busy map[policySlot]bool
+	// noRules marks a family whose rule dump failed with EAFNOSUPPORT: IPv6
+	// is disabled, or the kernel was built without policy routing for that
+	// family. Such a kernel puts every route of the family in main, whatever
+	// table it names, so nothing may be planned for it.
+	noRules map[bool]bool
+}
+
+// readPolicy returns the rules and routes in the kernel that are ours: rule
+// 32700 from all to main with suppress_prefixlength 1, rule 32701 from one
+// address to a table in our range, and the default routes that
+// policyRouteOwned accepts. On an error it still returns what it read, so a
+// cleanup can remove that much.
+func readPolicy() (k policyKernel, err error) {
+	k.busy, k.noRules = map[policySlot]bool{}, map[bool]bool{}
 	var errs []error
 	for _, v6 := range []bool{false, true} {
 		fam := netlinkFamily(v6)
 		list, e := dumpNetlink(func() ([]netlink.Rule, error) { return netlink.RuleList(fam) })
-		if e != nil && !(v6 && errors.Is(e, unix.EAFNOSUPPORT)) {
-			errs = append(errs, fmt.Errorf("list rules: %w", e))
+		switch {
+		case errors.Is(e, unix.EAFNOSUPPORT):
+			k.noRules[v6] = true
+		case e != nil:
+			errs = append(errs, fmt.Errorf("list %s rules: %w", policyFamilyName(v6), e))
 		}
+		tagged := slices.ContainsFunc(list, func(r netlink.Rule) bool { return r.Protocol != 0 })
 		for _, r := range list {
-			if pr, ok := ourRule(r, v6); ok {
-				rules = append(rules, pr)
+			if pr, ok := ourRule(r, v6, tagged); ok {
+				k.rules = append(k.rules, pr)
+			} else if policyTableOwned(r.Table) {
+				k.busy[policySlot{r.Table, v6}] = true
 			}
 		}
 		rts, e := dumpNetlink(func() ([]netlink.Route, error) {
 			return netlink.RouteListFiltered(fam, &netlink.Route{Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE)
 		})
 		if e != nil && !(v6 && errors.Is(e, unix.EAFNOSUPPORT)) {
-			errs = append(errs, fmt.Errorf("list routes: %w", e))
+			errs = append(errs, fmt.Errorf("list %s routes: %w", policyFamilyName(v6), e))
 		}
 		for _, r := range rts {
 			if pr, ok := ourRoute(r, v6); ok {
-				routes = append(routes, pr)
+				k.routes = append(k.routes, pr)
+			} else if policyTableOwned(r.Table) {
+				k.busy[policySlot{r.Table, v6}] = true
 			}
 		}
 	}
-	return rules, routes, errors.Join(errs...)
+	return k, errors.Join(errs...)
 }
 
-func ourRule(r netlink.Rule, v6 bool) (policyRule, bool) {
-	if r.Dst != nil || r.IifName != "" || r.OifName != "" || r.Mark != 0 || r.Mask != nil || r.Invert ||
-		r.Goto >= 0 || r.TunID != 0 || r.Tos != 0 || r.IPProto != 0 || r.Dport != nil || r.Sport != nil ||
+// ourRule accepts only rules of exactly the shape nlRule builds, with our
+// protocol when the kernel reports one.
+func ourRule(r netlink.Rule, v6, tagged bool) (policyRule, bool) {
+	if !policyRuleProtoOwned(int(r.Protocol), tagged) ||
+		r.Dst != nil || r.IifName != "" || r.OifName != "" || r.Mark != 0 || r.Mask != nil || r.Invert ||
+		r.Goto >= 0 || r.Flow >= 0 || r.TunID != 0 || r.Tos != 0 || r.IPProto != 0 || r.Dport != nil || r.Sport != nil ||
 		r.UIDRange != nil || r.SuppressIfgroup >= 0 {
 		return policyRule{}, false
 	}
@@ -224,7 +277,8 @@ func ourRule(r netlink.Rule, v6 bool) (policyRule, bool) {
 }
 
 func ourRoute(r netlink.Route, v6 bool) (policyRoute, bool) {
-	if !policyTableOwned(r.Table) || !isDefaultRoute(r) {
+	unicastDefault := r.Type == unix.RTN_UNICAST && isDefaultRoute(r) && len(r.MultiPath) == 0
+	if !policyRouteOwned(r.Table, r.LinkIndex, int(r.Protocol), unicastDefault) {
 		return policyRoute{}, false
 	}
 	gw := unspecifiedAddr(v6)
@@ -244,8 +298,11 @@ func ourRoute(r netlink.Route, v6 bool) (policyRoute, bool) {
 // 32700 rule in front of it: without that rule, traffic from the address to
 // the LAN would go through the gateway. So the 32700 rule is added first and
 // deleted last, and a family whose 32700 rule could not be added gets no new
-// 32701 rules. Stale rules and routes are deleted before new ones are added,
-// so a delete can never remove the route that replaced it.
+// routes or 32701 rules. A 32701 rule is only added once its table's route is
+// in, and routes are added, never replaced, so a route another program put in
+// the table after readPolicy looked is not overwritten. Stale rules and
+// routes are deleted before new ones are added, so a delete can never remove
+// the route that replaced it.
 func applyPolicy(addRules, delRules []policyRule, addRoutes, delRoutes []policyRoute) error {
 	var errs []error
 	fail := func(what fmt.Stringer, verb string, err error) {
@@ -272,13 +329,20 @@ func applyPolicy(addRules, delRules []policyRule, addRoutes, delRoutes []policyR
 			fail(r, "delete ", err)
 		}
 	}
+	routeFailed := map[policySlot]bool{}
 	for _, r := range addRoutes {
-		if err := netlink.RouteReplace(nlRoute(r)); err != nil {
+		slot := policySlot{r.Table, r.V6}
+		if mainFailed[r.V6] {
+			routeFailed[slot] = true
+			continue
+		}
+		if err := netlink.RouteAdd(nlRoute(r)); err != nil {
+			routeFailed[slot] = true
 			fail(r, "add ", err)
 		}
 	}
 	for _, r := range addRules {
-		if r.Priority != policyPrioMain && !mainFailed[r.V6] {
+		if r.Priority != policyPrioMain && !mainFailed[r.V6] && !routeFailed[policySlot{r.Table, r.V6}] {
 			if err := netlink.RuleAdd(nlRule(r)); err != nil && !errors.Is(err, unix.EEXIST) {
 				fail(r, "add ", err)
 			}
@@ -299,6 +363,7 @@ func nlRule(r policyRule) *netlink.Rule {
 	nr.Priority = r.Priority
 	nr.Family = netlinkFamily(r.V6)
 	nr.Table = r.Table
+	nr.Protocol = policyProto
 	if r.Src.IsValid() {
 		nr.Src = &net.IPNet{IP: r.Src.Addr().AsSlice(), Mask: net.CIDRMask(r.Src.Bits(), r.Src.Addr().BitLen())}
 	}
@@ -309,7 +374,7 @@ func nlRule(r policyRule) *netlink.Rule {
 }
 
 func nlRoute(r policyRoute) *netlink.Route {
-	rt := &netlink.Route{LinkIndex: r.Index, Table: r.Table, Dst: defaultDst(r.V6)}
+	rt := &netlink.Route{LinkIndex: r.Index, Table: r.Table, Dst: defaultDst(r.V6), Protocol: policyProto}
 	if r.Gateway.IsUnspecified() {
 		rt.Scope = netlink.SCOPE_LINK
 	} else {

@@ -37,6 +37,12 @@ const (
 	policyTableBase  = 52000
 	policyTableCount = 1 << 16
 	rtTableMain      = 254
+
+	// policyProto is the protocol ("l") that marks every rule and route this
+	// helper adds (FRA_PROTOCOL, rtm_protocol). It is none of the values the
+	// kernel's rtnetlink.h assigns. Removal only claims what carries it, so
+	// another program's route in the same table range is never deleted.
+	policyProto = 0x6c
 )
 
 // policyAdapter is an adapter with a default route in the main table.
@@ -72,6 +78,13 @@ type policyRoute struct {
 	OnLink  bool
 }
 
+// policySlot is one family's routing table. An IPv4 and an IPv6 table with
+// the same number are separate tables.
+type policySlot struct {
+	Table int
+	V6    bool
+}
+
 func policyTable(ifindex int) (int, bool) {
 	if ifindex <= 0 || ifindex >= policyTableCount {
 		return 0, false
@@ -85,11 +98,13 @@ func policyTableOwned(table int) bool {
 
 // planPolicy returns the rules and routes that keep each adapter's replies on
 // that adapter. An adapter gets a table for a family only if it has a default
-// route and at least one routable address in that family. The 32700 rule is
-// added for a family only if that family has a 32701 rule; on its own it
-// changes nothing. If two adapters share an address, the lower ifindex keeps
-// it. Both results are sorted.
-func planPolicy(adapters []policyAdapter) (rules []policyRule, routes []policyRoute) {
+// route and at least one routable address in that family. A table that busy
+// marks as used by another program is left alone, and skipped lists the
+// slots that an adapter would otherwise have used. The 32700 rule is added
+// for a family only if that family has a 32701 rule; on its own it changes
+// nothing. If two adapters share an address, the lowest ifindex that gets a
+// table keeps it. All results are sorted.
+func planPolicy(adapters []policyAdapter, busy map[policySlot]bool) (rules []policyRule, routes []policyRoute, skipped []policySlot) {
 	sorted := slices.SortedFunc(slices.Values(adapters), func(a, b policyAdapter) int {
 		return cmp.Compare(a.Index, b.Index)
 	})
@@ -121,6 +136,13 @@ func planPolicy(adapters []policyAdapter) (rules []policyRule, routes []policyRo
 			if len(srcs) == 0 {
 				continue
 			}
+			if slot := (policySlot{table, v6}); busy[slot] {
+				for _, r := range srcs {
+					delete(taken, r.Src.Addr())
+				}
+				skipped = append(skipped, slot)
+				continue
+			}
 			rules = append(rules, srcs...)
 			routes = append(routes, policyRoute{Table: table, V6: v6, Index: a.Index, Gateway: gw, OnLink: onLink})
 			if v6 {
@@ -140,7 +162,25 @@ func planPolicy(adapters []policyAdapter) (rules []policyRule, routes []policyRo
 	slices.SortFunc(routes, func(a, b policyRoute) int {
 		return cmp.Or(cmp.Compare(a.Table, b.Table), compareBool(a.V6, b.V6))
 	})
-	return rules, routes
+	return rules, routes, skipped
+}
+
+// policyRouteOwned reports whether a route in the kernel is one this helper
+// adds: a unicast default route tagged policyProto, in the table that belongs
+// to the adapter it leaves through. A route that fails any of these belongs
+// to another program, even when its table is in our range.
+func policyRouteOwned(table, ifindex, proto int, unicastDefault bool) bool {
+	t, ok := policyTable(ifindex)
+	return ok && t == table && proto == policyProto && unicastDefault
+}
+
+// policyRuleProtoOwned reports whether a rule's protocol is ours. Kernels
+// before 4.17 drop FRA_PROTOCOL, so there every rule reads back as 0, ours
+// included. tagged says that the kernel does report rule protocols, which
+// newer kernels show by tagging their own default rules RTPROT_KERNEL; then
+// only policyProto is ours.
+func policyRuleProtoOwned(proto int, tagged bool) bool {
+	return proto == policyProto || !tagged && proto == 0
 }
 
 // policyRoutable reports whether replies from addr can leave through a
@@ -200,6 +240,13 @@ func policyFamily(v6 bool) string {
 		return "-6"
 	}
 	return "-4"
+}
+
+func policyFamilyName(v6 bool) string {
+	if v6 {
+		return "IPv6"
+	}
+	return "IPv4"
 }
 
 func (r policyRule) String() string {
