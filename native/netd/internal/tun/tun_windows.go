@@ -331,15 +331,22 @@ func stopStrongHost() {
 	removeWeakHostFile()
 }
 
-func restoreStrongHost() {
-	putBack(readWeakHostFile())
+func restoreStrongHost() []string {
+	done := putBack(readWeakHostFile())
 	removeWeakHostFile()
+	return done
 }
 
-func putBack(lines []string) {
+// putBack restores the settings that the restore lines record, and returns
+// one line for each adapter it restored.
+func putBack(lines []string) []string {
+	var done []string
 	for _, l := range lines {
 		if f, ok := parseWeakHostLine(l); ok {
-			run("netsh", "interface", f[0], "set", "interface", "interface="+f[1], f[2], f[3], "store=active")
+			if run("netsh", "interface", f[0], "set", "interface", "interface="+f[1], f[2], f[3], "store=active") == nil {
+				done = append(done, fmt.Sprintf("restored %s %s on adapter %s (%s)", f[2], f[3], f[1], f[0]))
+			}
 		}
 	}
+	return done
 }

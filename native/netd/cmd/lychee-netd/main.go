@@ -64,7 +64,12 @@ func serve(args []string) int {
 	}
 	keepAdapter := runtime.GOOS == "darwin"
 
-	eng := newRealEngine()
+	// Until the control server exists, log lines such as what the engine's
+	// startup cleanup removed go to stderr, where Lychee reads them. The
+	// cleanup runs inside start: after preflight, so with the lock held, and
+	// before the control path is created.
+	logx.SetOutput(os.Stderr)
+	eng := newEngine()
 	eng.start()
 
 	tr, code, err := control.Listen(*controlPath)
@@ -123,6 +128,10 @@ var systemPreflight = preflightDeps{
 	netMergeRunning: platform.NetMergeRunning,
 	singleInstance:  platform.SingleInstance,
 }
+
+// newEngine builds the engine that serve runs. Tests replace it, with
+// systemPreflight, to run serve past preflight without touching the system.
+var newEngine = newRealEngine
 
 var (
 	errNetMergeRunning = errors.New("another connection-merging tool is running")

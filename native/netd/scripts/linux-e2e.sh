@@ -5,7 +5,8 @@
 # with default routes at different metrics). It proves the helper merges them: during 20 parallel
 # downloads through the TUN every adapter takes new flows and reports inbound traffic, and each NIC
 # receives more than 1 MB. It also checks the TUN, the capture routes, off, crash safety, the stale
-# socket, restart and quit.
+# socket, restart and quit, and that no policy rule or route is left after off and quit, or after a
+# kill -9 once the helper has started again.
 #
 # Discovery only uses adapters that have a hardware device and a default route, and the helper has
 # no way to force one in, so a veth pair cannot stand in for the second uplink. On a machine with
@@ -167,6 +168,28 @@ check_tun_gone() {
   ip link show "$TUN" >/dev/null 2>&1 && fail "$TUN still exists $1" || pass "$TUN is gone $1"
   [ "$(captured)" = 0 ] && pass "capture routes are gone $1" || fail "capture routes survived $1"
 }
+# policy_left: the policy rules and routes that keep replies on their adapter while merging and that
+# are still in the kernel, one per line. These are the rules at priority 32700 and 32701, and any
+# rule or route with the helper's protocol, 0x6c, which iproute2 prints as 108. They are not tied to
+# the TUN, so kill -9 leaves them behind and the next helper start removes them.
+policy_left() {
+  local fam
+  for fam in -4 -6; do
+    ip "$fam" rule show 2>/dev/null |
+      grep -E '^3270[01]:|[[:space:]]proto (108|0x6c)([[:space:]]|$)' | sed "s/^/ip $fam rule: /"
+    ip "$fam" route show table all proto 108 2>/dev/null | sed "s/^/ip $fam route: /"
+  done
+}
+check_policy_gone() {
+  local left
+  left=$(policy_left)
+  if [ -z "$left" ]; then
+    pass "no policy rules or routes are left $1"
+  else
+    fail "policy rules or routes are left $1:"
+    sed 's/^/      /' <<<"$left"
+  fi
+}
 
 echo "== build the control client"
 (cd "$HERE" && go build -o "$CLIENT" smokeclient.go) || need "cannot build smokeclient.go"
@@ -223,6 +246,12 @@ else
 fi
 mtu=$(cat "/sys/class/net/$TUN/mtu" 2>/dev/null)
 [ "$mtu" = 9000 ] && pass "TUN MTU is 9000" || fail "TUN MTU is ${mtu:-unknown}, want 9000"
+# The residue checks below only mean something if the rules were there to begin with.
+if ip -4 rule show | grep -qE '^32700:.*suppress_prefixlength 1'; then
+  pass "rule 32700 is in place, so replies leave through the adapter they arrived on"
+else
+  fail "rule 32700 is missing while merging"
+fi
 check_internet "HTTPS works through $TUN"
 
 if [ "$TWO" = 1 ]; then
@@ -264,6 +293,7 @@ echo "== off: the TUN and the routes go away, the internet still works"
 send off
 wait_until 10 state_is off && pass "merging turned off" || fail "state is $(field state), want off"
 check_tun_gone "after off"
+check_policy_gone "after off"
 check_internet "internet works after off"
 
 echo "== crash: kill -9 must not leave the machine offline, and leaves a stale socket"
@@ -281,6 +311,12 @@ SUDO_PID=""
 HELPER_PID=""
 close_session
 check_tun_gone "after kill -9"
+crash_left=$(policy_left)
+if [ -n "$crash_left" ]; then
+  echo "   kill -9 left $(grep -c . <<<"$crash_left") policy rule(s) and route(s) behind, as expected"
+else
+  skip "kill -9 left no policy rules or routes, so the restart has none to remove"
+fi
 check_internet "internet works after kill -9"
 if [ ! -S "$SOCK" ]; then
   fail "the socket is gone after kill -9, want it left behind stale"
@@ -290,15 +326,23 @@ else
   fail "the socket is not stale: $(cat "$WORK/stale.err")"
 fi
 
-echo "== restart replaces the stale socket, then on and quit exit cleanly"
+echo "== restart removes what kill -9 left and replaces the stale socket; cleanup, on and quit then work"
 ino=$(stat -c %i "$SOCK" 2>/dev/null)
 start_helper "$WORK/helper-2.log" || stop "the helper did not start again"
 [ "$(stat -c %i "$SOCK" 2>/dev/null)" != "$ino" ] && pass "the stale socket was replaced" ||
   fail "the socket was not replaced"
-if "$CLIENT" "$SOCK" on quit >"$WORK/quit.log" 2>&1; then
-  pass "on, then quit, were answered"
+# The helper clears crash residue before it creates its socket, so this holds once it listens.
+check_policy_gone "after the restart"
+if [ -n "$crash_left" ]; then
+  logged=$(grep -c '^cleanup: removed ' "$WORK/helper-2.log")
+  [ "$logged" -gt 0 ] && pass "the restarted helper logged the $logged rule(s) and route(s) it removed" ||
+    fail "the restarted helper did not log what it removed"
+fi
+# cleanup is what Repair network sends; it is only allowed while off.
+if "$CLIENT" "$SOCK" cleanup on quit >"$WORK/quit.log" 2>&1; then
+  pass "cleanup, on, then quit, were answered"
 else
-  fail "on, then quit: $(tail -n 3 "$WORK/quit.log")"
+  fail "cleanup, on, then quit: $(tail -n 3 "$WORK/quit.log")"
 fi
 if gone "$SUDO_PID" 15; then
   wait "$SUDO_PID"
@@ -310,5 +354,6 @@ else
 fi
 [ -e "$SOCK" ] && fail "the socket was left behind after quit" || pass "the socket was unlinked after quit"
 check_tun_gone "after quit"
+check_policy_gone "after quit"
 
 finish

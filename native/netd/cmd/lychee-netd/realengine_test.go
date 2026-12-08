@@ -1,14 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"net"
+	"os"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/tame-gg/lychee/native/netd/internal/control"
 	"github.com/tame-gg/lychee/native/netd/internal/engine"
+	"github.com/tame-gg/lychee/native/netd/internal/logx"
 	"github.com/tame-gg/lychee/native/netd/internal/nics"
 )
 
@@ -45,6 +48,8 @@ func (f *fakeNet) octets(idx int) (uint64, uint64, bool) {
 	return c[0], c[1], ok
 }
 
+// newTestEngine returns an engine that discovers f's adapters and reads f's
+// counters. Its stale cleanup finds nothing; tests that need one replace it.
 func newTestEngine(f *fakeNet) *realEngine {
 	if f.counters == nil {
 		f.counters = map[int][2]uint64{}
@@ -52,7 +57,17 @@ func newTestEngine(f *fakeNet) *realEngine {
 	e := newRealEngine()
 	e.discover = f.discover
 	e.octets = f.octets
+	e.stale = func() []string { return nil }
 	return e
+}
+
+// captureLog sends logx output to a buffer until the test ends.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	logx.SetOutput(&buf)
+	t.Cleanup(func() { logx.SetOutput(os.Stdout) })
+	return &buf
 }
 
 func testNic(name string, idx int, ip string) nics.Nic {
@@ -343,5 +358,57 @@ func TestAdaptersCarryDescription(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Adapters() = %+v, want %+v", got, want)
+	}
+}
+
+func TestStartClearsStaleBeforeDiscovery(t *testing.T) {
+	logged := captureLog(t)
+	var calls []string
+	f := &fakeNet{during: func() { calls = append(calls, "discover") }}
+	e := newTestEngine(f)
+	e.stale = func() []string {
+		calls = append(calls, "stale")
+		return []string{
+			"removed ip -4 rule pref 32700 from all lookup main suppress_prefixlength 1",
+			"removed ip -4 route default via 192.168.1.1 ifindex 2 table 52002",
+		}
+	}
+	// The fake discovers no adapters, so the probe loop has nothing to probe.
+	e.start()
+	got := append([]string(nil), calls...)
+	e.close()
+	if want := []string{"stale", "discover"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("start ran %q, want %q", got, want)
+	}
+	want := "cleanup: removed ip -4 rule pref 32700 from all lookup main suppress_prefixlength 1\n" +
+		"cleanup: removed ip -4 route default via 192.168.1.1 ifindex 2 table 52002\n"
+	if logged.String() != want {
+		t.Fatalf("log = %q, want %q", logged.String(), want)
+	}
+}
+
+func TestCleanupLogsWhatItRemoved(t *testing.T) {
+	logged := captureLog(t)
+	e := newTestEngine(&fakeNet{})
+	calls := 0
+	found := []string{"restored weakhostsend=enabled forwarding=disabled on adapter 12 (ipv4)"}
+	e.stale = func() []string {
+		calls++
+		return found
+	}
+	if err := e.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if want := "cleanup: " + found[0] + "\n"; calls != 1 || logged.String() != want {
+		t.Fatalf("cleanup ran %d times and logged %q, want once and %q", calls, logged.String(), want)
+	}
+
+	found = nil
+	logged.Reset()
+	if err := e.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || logged.Len() != 0 {
+		t.Fatalf("a cleanup with nothing to clear ran %d times in all and logged %q", calls, logged.String())
 	}
 }

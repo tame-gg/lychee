@@ -198,10 +198,13 @@ func syncScoped(stop chan struct{}) error {
 	return first
 }
 
-func cleanupScoped() {
+// cleanupScoped removes the scoped default routes a crashed run added, the
+// ones that repeat an adapter's unscoped default route through the same
+// gateway. It returns one line for each route it removed.
+func cleanupScoped() []string {
 	routes, err := nics.DefaultRoutes()
 	if err != nil {
-		return
+		return nil
 	}
 	unscoped := map[scopedKey]string{}
 	for _, r := range routes {
@@ -209,10 +212,18 @@ func cleanupScoped() {
 			unscoped[scopedKey{r.Name, r.V6}] = r.GW.String()
 		}
 	}
+	var removed []string
 	for _, r := range routes {
 		k := scopedKey{r.Name, r.V6}
 		if gw, ok := unscoped[k]; ok && r.Scoped && r.GW != nil && r.GW.String() == gw {
-			run("/sbin/route", scopedArgs("delete", k, gw)...)
+			if run("/sbin/route", scopedArgs("delete", k, gw)...) == nil {
+				fam := "IPv4"
+				if k.v6 {
+					fam = "IPv6"
+				}
+				removed = append(removed, fmt.Sprintf("removed the %s default route via %s scoped to %s", fam, gw, k.name))
+			}
 		}
 	}
+	return removed
 }

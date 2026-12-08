@@ -54,8 +54,10 @@ func startPolicySync() error {
 }
 
 // clearPolicy stops the sync and removes every rule and route that is ours,
-// including those a crashed helper left behind.
-func clearPolicy() {
+// including those a crashed helper left behind. It returns one line for each
+// rule or route that is gone afterwards. The kernel is read again for that,
+// because applyPolicy reports failed deletes only as one joined error.
+func clearPolicy() []string {
 	policy.mu.Lock()
 	defer policy.mu.Unlock()
 	if policy.stop != nil {
@@ -63,7 +65,23 @@ func clearPolicy() {
 		policy.stop = nil
 	}
 	k, _ := readPolicy()
+	if len(k.rules) == 0 && len(k.routes) == 0 {
+		return nil
+	}
 	applyPolicy(nil, k.rules, nil, k.routes)
+	left, _ := readPolicy()
+	var removed []string
+	for _, r := range k.rules {
+		if !slices.Contains(left.rules, r) {
+			removed = append(removed, "removed "+r.String())
+		}
+	}
+	for _, r := range k.routes {
+		if !slices.Contains(left.routes, r) {
+			removed = append(removed, "removed "+r.String())
+		}
+	}
+	return removed
 }
 
 // syncPolicy diffs the plan against the rules and routes in the kernel, not
