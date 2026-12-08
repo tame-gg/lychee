@@ -12,10 +12,12 @@ files:
   - '!electron.vite.config.{js,ts,mjs,cjs}'
   - '!{.eslintcache,eslint.config.mjs,.prettierignore,.prettierrc.yaml,dev-app-update.yml,CHANGELOG.md,README.md}'
   - '!{.env,.env.*,.npmrc,pnpm-lock.yaml}'
-  # koffi ships prebuilds for every OS; it's loaded on Linux (network/deviceBinding.ts) and on
-  # Windows (download/sparseFile.ts).
+  # koffi ships prebuilds for every OS; it's loaded on Linux and macOS (network/deviceBinding.ts)
+  # and on Windows (network/deviceBinding.ts, download/sparseFile.ts, network/merge/windowsPipe.ts).
+  # The win, mac and linux sections below narrow this to the package's own architecture, and
+  # scripts/check-torrent-package.mjs checks that each package holds its own prebuild and no other.
   - '!node_modules/koffi/{src,vendor,doc}/**'
-  - '!node_modules/koffi/build/koffi/!(linux_x64|linux_arm64|win32_x64|win32_arm64)/**'
+  - '!node_modules/koffi/build/koffi/!(linux_x64|linux_arm64|win32_x64|win32_arm64|darwin_x64|darwin_arm64)/**'
   # Lychee uses TCP peers only. simple-peer is patched to use browser globals instead of loading
   # the native WebRTC polyfill; don't ship unused host-platform binaries in cross-platform builds.
   - '!node_modules/node-datachannel/**'
@@ -37,6 +39,8 @@ extraResources:
   - from: build/licenses/lightning-LICENSE.txt
     to: licenses/lightning-LICENSE.txt
 win:
+  files:
+    - '!node_modules/koffi/build/koffi/!(win32_${arch})/**'
   # Wintun (wintun.dll) ships only in Windows builds, and its license must ship with it.
   # electron-builder adds this to the top-level extraResources above.
   extraResources:
@@ -63,6 +67,8 @@ nsis:
   uninstallDisplayName: ${productName}
   createDesktopShortcut: always
 mac:
+  files:
+    - '!node_modules/koffi/build/koffi/!(darwin_${arch})/**'
   # Only the zips go by this name: the dmg has its own (dmg.artifactName).
   artifactName: ${name}-${version}-${arch}-mac.${ext}
   extraResources:
@@ -106,6 +112,8 @@ mac:
 dmg:
   artifactName: ${name}-${version}-${arch}.${ext}
 linux:
+  files:
+    - '!node_modules/koffi/build/koffi/!(linux_${arch})/**'
   extraResources:
     - from: build/netd/linux-${arch}
       to: helper
