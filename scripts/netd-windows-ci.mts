@@ -310,11 +310,14 @@ async function fromFilteredToken(): Promise<void> {
   const work = mkdtempSync(join(tmpdir(), 'lychee-ci-filtered-'))
   const result = join(work, 'result.json')
   const output = join(work, 'output.txt')
+  // cmd.exe holds output.txt open until node has exited, so the parent waits for this file, which
+  // cmd.exe writes only after that, before it reads the output or removes the folder.
+  const done = join(work, 'done')
   const command = join(work, 'filtered.cmd')
   const self = fileURLToPath(import.meta.url)
   writeFileSync(
     command,
-    `@echo off\r\n"${process.execPath}" --experimental-strip-types "${self}" --filtered "${result}" > "${output}" 2>&1\r\n`
+    `@echo off\r\n"${process.execPath}" --experimental-strip-types "${self}" --filtered "${result}" > "${output}" 2>&1\r\necho done> "${done}"\r\n`
   )
   const runas = spawnSync(
     systemTool(process.env, 'runas.exe'),
@@ -323,12 +326,16 @@ async function fromFilteredToken(): Promise<void> {
   )
   if (runas.status !== 0) throw new Error(`runas failed: ${runas.stdout}${runas.stderr}`)
   const deadline = Date.now() + FILTERED_TIMEOUT_MS
-  while (!existsSync(result) && Date.now() < deadline) await sleep(500)
+  while (!existsSync(done) && Date.now() < deadline) await sleep(500)
   const printed = existsSync(output) ? readFileSync(output, 'utf8') : ''
   for (const line of printed.split(/\r?\n/).filter(Boolean)) log(`filtered: ${line}`)
   if (!existsSync(result)) throw new Error('the filtered-token run did not finish')
   const report = JSON.parse(readFileSync(result, 'utf8')) as FilteredReport
-  rmSync(work, { recursive: true, force: true })
+  try {
+    rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  } catch (error) {
+    log(`could not remove ${work}: ${describe(error)}`)
+  }
   for (const step of report.steps) pass(`filtered token: ${step}`)
   if (report.error) throw new Error(`filtered token: ${report.error}`)
 }
