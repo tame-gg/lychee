@@ -11,8 +11,9 @@ on:
     paths:
       - 'native/netd/**'
       - 'src/main/network/merge/**'
-      - 'scripts/netd-windows-ci.mts'
-      - 'scripts/build-netd.mjs'
+      - 'src/shared/merge*'
+      # netd-windows-ci.mts, and build-netd.mjs with the scripts it imports.
+      - 'scripts/*netd*'
       - 'scripts/fetch-wintun.mjs'
       - 'e2e/windowsInstall.spec.ts'
       - 'build/installer.nsh'
