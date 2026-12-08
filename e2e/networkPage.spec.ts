@@ -587,6 +587,23 @@ for (const { outcome, word, role, hint, detail, on, timeout } of OUTCOMES) {
   })
 }
 
+/** The removal's buttons, read in one go: the simulated administrator prompt is over sooner than a
+ * few locator checks take. `dialog` is null while the confirmation is closed. */
+async function removalButtons(page: Page): Promise<{ footer: string; dialog: string[] | null }> {
+  return page.evaluate(() => {
+    const state = (button: HTMLButtonElement): string =>
+      `${button.textContent}${button.disabled ? ' (disabled)' : ''}`
+    const footer = Array.from(document.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Remove network helper'
+    )
+    const dialog = document.querySelector('[role="alertdialog"]')
+    return {
+      footer: footer ? state(footer) : 'missing',
+      dialog: dialog ? Array.from(dialog.querySelectorAll('button'), state) : null
+    }
+  })
+}
+
 test.describe('simulated setup on a Mac', () => {
   test.use({ appEnv: { LYCHEE_NETWORK_PAGE: 'mock:not_installed' } })
 
@@ -599,19 +616,33 @@ test.describe('simulated setup on a Mac', () => {
     const toggle = page.getByRole('switch', { name: 'Combine connections' })
     await toggle.click()
     await expect(statusWord(page)).toHaveText('Helper not installed')
+    const remove = page.getByRole('button', { name: 'Remove network helper' })
     await page.getByRole('alert').getByRole('button', { name: 'Set up network helper' }).click()
+    // One administrator prompt at a time: no removal while the setup waits on its prompt.
+    await expect
+      .poll(() => removalButtons(page))
+      .toEqual({ footer: 'Remove network helper (disabled)', dialog: null })
     await expect(statusWord(page)).toHaveText('Starting…')
     await expect(statusWord(page)).toHaveText('Merging')
+    await expect(remove).toBeEnabled()
 
-    await page.getByRole('button', { name: 'Remove network helper' }).click()
+    await remove.click()
     const dialog = page.getByRole('alertdialog', { name: 'Remove network helper?' })
     await dialog.getByRole('button', { name: 'Cancel' }).click()
     await expect(dialog).toHaveCount(0)
     await expect(statusWord(page)).toHaveText('Merging')
-    await page.getByRole('button', { name: 'Remove network helper' }).click()
+    await remove.click()
     await dialog.getByRole('button', { name: 'Remove helper' }).click()
+    // The confirmation stays up, busy, while the removal waits on its prompt.
+    await expect
+      .poll(() => removalButtons(page))
+      .toEqual({
+        footer: 'Remove network helper (disabled)',
+        dialog: ['Cancel (disabled)', 'Removing… (disabled)']
+      })
     await expect(dialog).toHaveCount(0)
     await expect(statusWord(page)).toHaveText('Off')
+    await expect(remove).toBeEnabled()
     await expect(toggle).not.toBeChecked()
     await toggle.click()
     await expect(statusWord(page)).toHaveText('Helper not installed')

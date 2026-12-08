@@ -143,6 +143,8 @@ export function NetworkScreen(): React.JSX.Element {
   const separateSetup = window.lychee.platform === 'darwin'
   const restartable =
     merging.settings.enabled && (merging.status === 'stopped' || merging.status === 'unavailable')
+  // Each asks for an administrator password, and a removal must not race a setup.
+  const helperBusy = setup.busy || removal.busy
   const setupLabel = !separateSetup
     ? null
     : merging.status === 'not_installed'
@@ -319,7 +321,7 @@ export function NetworkScreen(): React.JSX.Element {
               size="sm"
               variant="secondary"
               className="shrink-0"
-              disabled={setup.busy}
+              disabled={helperBusy}
               onClick={runSetup}
             >
               {setupLabel}
@@ -513,7 +515,7 @@ export function NetworkScreen(): React.JSX.Element {
               type="button"
               size="sm"
               variant="secondary"
-              disabled={removal.busy}
+              disabled={helperBusy}
               onClick={() => setRemoval({ open: true, busy: false, error: null })}
             >
               Remove network helper
@@ -524,9 +526,10 @@ export function NetworkScreen(): React.JSX.Element {
 
       <AlertDialog
         open={removal.open}
-        onOpenChange={(open) => {
-          if (!removal.busy) setRemoval({ open, busy: false, error: null })
-        }}
+        // Reads the latest state, not this render's, so nothing closes it while the removal runs.
+        onOpenChange={(open) =>
+          setRemoval((current) => (current.busy ? current : { open, busy: false, error: null }))
+        }
       >
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -545,11 +548,12 @@ export function NetworkScreen(): React.JSX.Element {
             )}
             <AlertDialogCancel disabled={removal.busy}>Cancel</AlertDialogCancel>
             <AlertDialogAction
-              disabled={removal.busy}
+              disabled={helperBusy}
               className={buttonVariants({ variant: 'destructive', size: 'sm' })}
               onClick={(event) => {
-                // Stays open until the removal is done, and open if it fails.
-                event.preventDefault()
+                // Skips Base UI's own close: the confirmation stays open until the removal is done,
+                // and stays open if it fails.
+                event.preventBaseUIHandler()
                 runRemoval()
               }}
             >
