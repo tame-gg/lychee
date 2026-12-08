@@ -441,6 +441,31 @@ func TestPipeCloseUnblocksAccept(t *testing.T) {
 	}
 }
 
+// TestPipeReadDeadline lets a read run past its deadline, then checks that
+// the connection still delivers the next bytes in full.
+func TestPipeReadDeadline(t *testing.T) {
+	tr, path := listenTestPipe(t)
+	cl := dialTestPipe(t, path)
+	srvConn := acceptWithin(t, tr.Listener)
+
+	srvConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	buf := make([]byte, 4)
+	n, err := srvConn.Read(buf)
+	var ne net.Error
+	if n != 0 || !errors.As(err, &ne) || !ne.Timeout() {
+		t.Fatalf("read past the deadline gave %d, %v, want a timeout", n, err)
+	}
+
+	if _, err := cl.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	srvConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	n, err = srvConn.Read(buf)
+	if err != nil || string(buf[:n]) != "ping" {
+		t.Fatalf("read %q, %v after a timed-out read, want ping", buf[:n], err)
+	}
+}
+
 var procCreateRestrictedToken = modadvapi32.NewProc("CreateRestrictedToken")
 
 const disableMaxPrivilege = 0x1

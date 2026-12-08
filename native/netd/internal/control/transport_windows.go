@@ -285,8 +285,7 @@ func (c *pipeConn) op(p []byte, write bool, deadline time.Time) (int, error) {
 		if !deadline.IsZero() {
 			ms := time.Until(deadline).Milliseconds()
 			if ms <= 0 {
-				windows.CancelIoEx(c.h, ov)
-				return 0, timeoutError{}
+				return c.cancel(ov, &done)
 			}
 			timeout = uint32(ms)
 		}
@@ -295,8 +294,7 @@ func (c *pipeConn) op(p []byte, write bool, deadline time.Time) (int, error) {
 			return 0, werr
 		}
 		if s == uint32(windows.WAIT_TIMEOUT) {
-			windows.CancelIoEx(c.h, ov)
-			return 0, timeoutError{}
+			return c.cancel(ov, &done)
 		}
 		err = windows.GetOverlappedResult(c.h, ov, &done, false)
 	}
@@ -304,6 +302,19 @@ func (c *pipeConn) op(p []byte, write bool, deadline time.Time) (int, error) {
 		return int(done), err
 	}
 	return int(done), nil
+}
+
+// cancel stops a request that ran past its deadline. The kernel writes to ov
+// and the buffer until the request completes, so cancel waits for that
+// before returning. A request that completed before the cancel took effect
+// keeps its result.
+func (c *pipeConn) cancel(ov *windows.Overlapped, done *uint32) (int, error) {
+	windows.CancelIoEx(c.h, ov)
+	err := windows.GetOverlappedResult(c.h, ov, done, true)
+	if errors.Is(err, windows.ERROR_OPERATION_ABORTED) {
+		return int(*done), timeoutError{}
+	}
+	return int(*done), err
 }
 
 func (c *pipeConn) Read(p []byte) (int, error) {
