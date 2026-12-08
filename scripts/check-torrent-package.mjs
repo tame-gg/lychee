@@ -77,10 +77,12 @@ function checkKoffi(context, resources, entries) {
     throw new Error(`koffi's ${triplet} prebuild is not unpacked next to app.asar (${prebuild})`)
   }
 
+  // Anywhere in the archive, not only in the app's own node_modules: a koffi nested in another
+  // package, or a stray earlier build, ships just the same.
   const others = new Set()
   for (const entry of entries) {
-    const packaged = /^\/node_modules\/koffi\/build\/koffi\/([^/]+)(\/|$)/.exec(entry)?.[1]
-    if (packaged && packaged !== triplet) others.add(packaged)
+    const match = /^(.*\/node_modules\/koffi\/build\/koffi\/([^/]+))(\/|$)/.exec(entry)
+    if (match && match[2] !== triplet) others.add(match[1])
   }
   if (others.size) {
     throw new Error(`Packaged app holds koffi prebuilds it can't load: ${[...others].join(', ')}`)
