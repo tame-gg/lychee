@@ -41,7 +41,8 @@ test.describe('commands and state machine (12.4)', () => {
       state_since: 1759999999500,
       error: null,
       autopause: { enabled: true, status: 'manual_off' },
-      tun: { name: null, open: false },
+      // The default identity is a macOS helper: its utun exists from startup (10.2 step 8).
+      tun: { name: 'utun5', open: true },
       skipped: []
     })
     expect(Object.keys(status)).toEqual([
@@ -104,6 +105,90 @@ test.describe('commands and state machine (12.4)', () => {
     })
   })
 
+  test('a macOS helper keeps its utun from startup through off and quit', async ({ netd }) => {
+    const { fake, client, hello } = await netd.session()
+    expect(hello.state.data).toMatchObject({ state: 'off', tun: { name: 'utun5', open: true } })
+    await client.request({ id: 2, cmd: 'on' })
+    expect(await client.readJson()).toMatchObject({
+      event: 'state',
+      data: { state: 'starting', tun: { name: 'utun5', open: true } }
+    })
+    expect(await client.readJson()).toMatchObject({
+      event: 'state',
+      data: { state: 'on', tun: { name: 'utun5', open: true } }
+    })
+    expect(await client.readJson()).toEqual({ id: 2, ok: true, result: { state: 'on' } })
+    await client.request({ id: 3, cmd: 'quit' })
+    expect(await client.readJson()).toMatchObject({
+      event: 'state',
+      data: { state: 'off', tun: { name: 'utun5', open: true } }
+    })
+    expect(await client.readJson()).toEqual({ id: 3, ok: true, result: {} })
+    await client.expectEof()
+    expect((await fake.exited).code).toBe(0)
+  })
+
+  test('a macOS helper without a capture driver creates no utun at startup', async ({ netd }) => {
+    const { hello } = await netd.session({
+      capture: { available: false, error: 'utun: operation not permitted' }
+    })
+    expect(hello.state.data).toMatchObject({ state: 'off', tun: { name: null, open: false } })
+  })
+
+  test('a Linux helper creates its adapter at on and removes it at quit', async ({ netd }) => {
+    const { client, hello } = await netd.session({
+      os: 'linux',
+      capabilities: ['link_counters'],
+      tunName: 'lychee-netd'
+    })
+    expect(hello.state.data).toMatchObject({ state: 'off', tun: { name: null, open: false } })
+    await client.request({ id: 2, cmd: 'on' })
+    expect(await client.readJson()).toMatchObject({
+      data: { state: 'starting', tun: { name: null, open: false } }
+    })
+    expect(await client.readJson()).toMatchObject({
+      data: { state: 'on', tun: { name: 'lychee-netd', open: true } }
+    })
+    await client.readJson()
+    await client.request({ id: 3, cmd: 'quit' })
+    expect(await client.readJson()).toMatchObject({
+      event: 'state',
+      data: { state: 'off', tun: { name: null, open: false } }
+    })
+    expect(await client.readJson()).toEqual({ id: 3, ok: true, result: {} })
+    await client.expectEof()
+  })
+
+  test('quit while paused by itself sends no state event before its response', async ({ netd }) => {
+    // Section 7.14: only a helper that is merging turns off first. One that paused itself has
+    // nothing to turn off, and quit leaves its autopause state alone until the shutdown.
+    const { fake, client } = await netd.session()
+    await client.request({ id: 2, cmd: 'on' })
+    await client.readLines(3)
+    expect(fake.autoPause()).toBe(true)
+    expect(await client.readJson()).toMatchObject({
+      event: 'state',
+      data: { state: 'paused_auto', autopause: { status: 'waiting' } }
+    })
+    await client.request({ id: 3, cmd: 'quit' })
+    expect(await client.readJson()).toEqual({ id: 3, ok: true, result: {} })
+    await client.expectEof()
+    expect((await fake.exited).code).toBe(0)
+  })
+
+  test('quit in error sends no state event before its response', async ({ netd }) => {
+    // The error stays until `off` or a successful `on` clears it; quit does neither (7.14).
+    const { fake, client } = await netd.session()
+    fake.setOnFailure('route 0.0.0.0/1: file exists')
+    await client.request({ id: 2, cmd: 'on' })
+    await client.readLines(2)
+    expect(errorOf(await client.readJson<Response>()).code).toBe('internal')
+    await client.request({ id: 3, cmd: 'quit' })
+    expect(await client.readJson()).toEqual({ id: 3, ok: true, result: {} })
+    await client.expectEof()
+    expect((await fake.exited).code).toBe(0)
+  })
+
   test('on emits starting then on before the response, with state_since and the tun', async ({
     netd
   }) => {
@@ -115,7 +200,7 @@ test.describe('commands and state machine (12.4)', () => {
       ts: 1760000001000,
       state: 'starting',
       state_since: 1760000001000,
-      tun: { name: null, open: false }
+      tun: { name: 'utun5', open: true }
     })
     const on = await client.readJson<Event<Snapshot>>()
     expect(on.data).toMatchObject({
@@ -158,6 +243,7 @@ test.describe('commands and state machine (12.4)', () => {
       data: {
         state: 'error',
         error: { message: 'route 0.0.0.0/1: file exists' },
+        // A failed tun.On tears the adapter down, the kept macOS utun included.
         tun: { name: null, open: false }
       }
     })
@@ -177,10 +263,15 @@ test.describe('commands and state machine (12.4)', () => {
       data: { state: 'off', error: null }
     })
     expect(await client.readJson()).toEqual({ id: 5, ok: true, result: { state: 'off' } })
-    // A later on succeeds once the fault is gone.
+    // A later on succeeds once the fault is gone, and creates the utun again.
     fake.setOnFailure(null)
     await client.request({ id: 6, cmd: 'on' })
-    await client.readLines(2)
+    expect(await client.readJson()).toMatchObject({
+      data: { state: 'starting', tun: { name: null, open: false } }
+    })
+    expect(await client.readJson()).toMatchObject({
+      data: { state: 'on', tun: { name: 'utun5', open: true } }
+    })
     expect(await client.readJson()).toEqual({ id: 6, ok: true, result: { state: 'on' } })
   })
 
@@ -314,6 +405,26 @@ test.describe('commands and state machine (12.4)', () => {
       data: { state: 'on', autopause: { status: 'disabled' } }
     })
     await client.readJson()
+  })
+
+  test('a failed automatic resume reports error and removes the kept utun', async ({ netd }) => {
+    const { fake, client } = await netd.session()
+    await client.request({ id: 2, cmd: 'on' })
+    await client.readLines(3)
+    expect(fake.autoPause()).toBe(true)
+    expect(await client.readJson()).toMatchObject({
+      data: { state: 'paused_auto', tun: { name: 'utun5', open: true } }
+    })
+    fake.setOnFailure('route 0.0.0.0/1: file exists')
+    expect(fake.autoResume()).toBe(true)
+    expect(await client.readJson()).toMatchObject({ data: { state: 'starting' } })
+    expect(await client.readJson()).toMatchObject({
+      data: {
+        state: 'error',
+        error: { message: 'route 0.0.0.0/1: file exists' },
+        tun: { name: null, open: false }
+      }
+    })
   })
 
   test('autopause never starts merging without an on request', async ({ netd }) => {

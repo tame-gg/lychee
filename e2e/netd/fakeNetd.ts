@@ -338,6 +338,11 @@ export class FakeNetd extends EventEmitter {
     this.sampler = options.sampler ?? defaultSampler
     this.ipv6CoversAll = options.ipv6CoversAll ?? 'derive'
     this.capture = options.capture ?? { available: true, error: null }
+    // Section 10.2 step 8: a helper that keeps its adapter (macOS) creates the utun at startup when
+    // capture is available, so it is open from the first state event although merging is off.
+    if (this.keepsDevice() && this.capture.available) {
+      this.tun = { name: this.tunName, open: true }
+    }
     this.adapters = (options.adapters ?? appendixBAdapters).map((a) => ({ ...a }))
     this.skipped = (options.skipped ?? []).map((s) => ({ ...s }))
     this.stateSince = this.clock.now()
@@ -489,6 +494,8 @@ export class FakeNetd extends EventEmitter {
       this.onInProgress = false
       if (this.onFailure) {
         this.lastError = { message: this.onFailure }
+        // A failed tun.On tears the adapter down, a kept utun included; the next `on` recreates it.
+        this.tun = { name: null, open: false }
       } else {
         this.routesOn = true
         this.waiting = false
@@ -631,8 +638,10 @@ export class FakeNetd extends EventEmitter {
     }
     if (this.exitedFlag || this.quitting) return
     // Section 10.3: the grace timer starts when the session drops and restarts when a connection
-    // accepted during it fails to become the session.
-    if (!this.sessionConn && this.pending.size === 0 && this.sessionCounter > 0) {
+    // accepted during it fails to become the session. Section 10.2: it also starts when a
+    // connection fails before the first session, since that connection cancelled the startup
+    // timer, so a helper whose first client went away before hello still exits.
+    if (!this.sessionConn && this.pending.size === 0) {
       this.startGrace()
     }
   }
@@ -1141,6 +1150,8 @@ export class FakeNetd extends EventEmitter {
       this.onInProgress = false
       if (this.onFailure) {
         this.lastError = { message: this.onFailure }
+        // A failed tun.On tears the adapter down, a kept utun included; the next `on` recreates it.
+        this.tun = { name: null, open: false }
         this.refreshState()
         this.respond(conn, req, error('internal', this.onFailure))
         return
@@ -1312,16 +1323,21 @@ export class FakeNetd extends EventEmitter {
     const err = this.validate(req, {})
     if (err) return this.respond(conn, req, err)
     this.afterScript('quit', () => {
-      // Appendix B: the `off` state event precedes the quit response, then EOF (10.4).
+      // Appendix B: the `off` state event precedes the quit response, then EOF (10.4). As in the
+      // real cmdQuit, only a helper that is merging turns off here, and it leaves the autopauser
+      // alone, so it reports autopause `idle` rather than `manual_off`; a helper that is off,
+      // paused by itself or in error changes nothing and sends no state event (7.14). An automatic
+      // resume still under way counts as merging: the real helper finishes it before it reads
+      // `quit`. Turning off keeps a macOS utun, as `off` does, so that event still reports it
+      // open; the shutdown below removes it after the last frame.
       this.quitting = true
-      this.routesOn = false
-      this.onInProgress = false
-      this.manualOff = true
-      this.waiting = false
-      this.held = false
-      this.lastError = null
-      this.tun = { name: null, open: false }
-      this.refreshState()
+      if (this.routesOn || this.onInProgress) {
+        this.routesOn = false
+        this.onInProgress = false
+        this.lastError = null
+        if (!this.keepsDevice()) this.tun = { name: null, open: false }
+        this.refreshState()
+      }
       this.respond(conn, req, {})
       this.shutdown(0, 'quit')
     })

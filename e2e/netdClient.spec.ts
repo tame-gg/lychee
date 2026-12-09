@@ -185,7 +185,7 @@ test('Appendix B: the client sends the exact request frames and understands the 
   const closing = nextEvent(client, 'close')
   expect(await client.quit()).toBe(true)
   expect((await closing).reason).toBe('quit')
-  expect(client.lastState).toMatchObject({ state: 'off', tun: { name: null, open: false } })
+  expect(client.lastState).toMatchObject({ state: 'off', tun: { name: 'utun5', open: true } })
   expect((await fake.exited).code).toBe(0)
 
   expect(wire.sent).toEqual([
@@ -205,7 +205,7 @@ test('Appendix B: the client sends the exact request frames and understands the 
     },
     {
       exact:
-        '{"event":"state","seq":1,"data":{"ts":1760000000000,"state":"off","state_since":1759999999500,"error":null,"capture":{"available":true,"error":null},"autopause":{"enabled":true,"status":"manual_off"},"ipv6":{"mode":"auto","effective":"refused","detail":"auto: refused, apps fall back to IPv4 so every adapter is used (not every adapter has IPv6)"},"tun":{"name":null,"open":false}}}'
+        '{"event":"state","seq":1,"data":{"ts":1760000000000,"state":"off","state_since":1759999999500,"error":null,"capture":{"available":true,"error":null},"autopause":{"enabled":true,"status":"manual_off"},"ipv6":{"mode":"auto","effective":"refused","detail":"auto: refused, apps fall back to IPv4 so every adapter is used (not every adapter has IPv6)"},"tun":{"name":"utun5","open":true}}}'
     },
     { exact: '{"id":2,"ok":true,"result":{"interval_ms":1000}}' },
     {
@@ -241,7 +241,7 @@ test('Appendix B: the client sends the exact request frames and understands the 
     {
       fragments: [
         '{"event":"state","seq":6,"data":{"ts":1760000020000,"state":"off",',
-        '"tun":{"name":null,"open":false}}}'
+        '"tun":{"name":"utun5","open":true}}}'
       ]
     },
     { exact: '{"id":8,"ok":true,"result":{}}' }

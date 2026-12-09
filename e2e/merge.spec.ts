@@ -409,3 +409,29 @@ tunTest(
     await expect.poll(ids).toEqual(['wifi', 'utun5'])
   }
 )
+
+tunTest(
+  "a macOS helper's utun stays out of the networks while merging is off, since the helper keeps it",
+  async ({ lychee, netd }) => {
+    // The default identity is a macOS helper (keep_adapter_on_off): its utun exists from startup
+    // and outlives `off` (spec 7.5, 8.3), so the name it reports has to stay hidden while off too.
+    await netd.start({ helperVersion: version })
+    const state = async (): Promise<MergeState> => (await lychee.api.mergeState()) as MergeState
+    const ids = async (): Promise<string[]> =>
+      ((await lychee.api.listInterfaces()) as NetworkInterfaceInfo[]).map((iface) => iface.id)
+    expect(await ids()).toEqual(['wifi', 'utun5'])
+
+    await lychee.api.setMerging(true)
+    await expect.poll(async () => (await state()).status).toBe('on')
+    await expect.poll(ids).toEqual(['wifi'])
+
+    // The state event that turns the status off is pushed at once, so the list reflects it now.
+    await lychee.api.setMerging(false)
+    await expect.poll(async () => (await state()).status).toBe('off')
+    expect(await state()).toMatchObject({
+      helperState: 'off',
+      tun: { name: 'utun5', open: true }
+    })
+    expect(await ids()).toEqual(['wifi'])
+  }
+)
