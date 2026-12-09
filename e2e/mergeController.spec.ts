@@ -836,6 +836,32 @@ test.describe('a launch whose administrator prompt is still up', () => {
       await locked.close()
     }
   })
+
+  test('a socket of this user’s at the control path that refuses it gets only the connect timeout', async ({
+    make,
+    netd
+  }) => {
+    test.skip(
+      process.platform === 'win32' || process.getuid?.() === 0,
+      'needs a Unix socket this user may not connect to'
+    )
+    // The socket is this user's, so it is not one the new helper is kept from: something already
+    // answers there, and no prompt is still waiting to start it.
+    const locked = await lockedSocket(`${netd.path}.locked`)
+    try {
+      const h = make({ timing: { ...timing, promptTimeoutMs: 5000 } })
+      const prompts = promptedLaunches(h, locked.path)
+      await h.controller.start()
+      const started = Date.now()
+      await h.controller.setMerging(true)
+      expect(Date.now() - started).toBeLessThan(3000)
+      expect(h.status()).toBe('unavailable')
+      expect(h.controller.state().message).toMatch(/^could not connect to the network helper: /)
+      expect(prompts[0].kills()).toBe(0)
+    } finally {
+      await locked.close()
+    }
+  })
 })
 
 test.describe('helper errors', () => {
