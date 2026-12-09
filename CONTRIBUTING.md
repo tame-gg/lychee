@@ -11,7 +11,7 @@ npm install
 npm run dev
 ```
 
-Requires Node.js 22.12+ and npm 9+, on Windows, macOS, or Linux. Packaging (`npm run build` and every `build:*` script) also needs Go 1.27+ for the network helper, `lychee-netd` (`native/netd`, built by `npm run build:netd`); `go.mod` pins the exact toolchain, which Go fetches on its own. The helper's Go tests (`npm run test:netd`) need no root; on macOS a few of them skip unless the loopback aliases `sudo ifconfig lo0 alias 127.0.0.2/32` and `127.0.0.3/32` exist.
+Requires Node.js 22.12+ and npm 9+, on Windows, macOS, or Linux. Packaging (`npm run build` and every `build:*` script) also needs Go 1.27+ for the network helper, `lychee-netd` (`native/netd`, built by `npm run build:netd`). The helper is always built with the exact Go release that `go.mod`'s `toolchain` line names: the build sets `GOTOOLCHAIN` to it, and Go downloads that release through its module proxy the first time if it is not the one installed. The helper's Go tests (`npm run test:netd`) need no root; on macOS a few of them skip unless the loopback aliases `sudo ifconfig lo0 alias 127.0.0.2/32` and `127.0.0.3/32` exist.
 
 ## Packaging
 

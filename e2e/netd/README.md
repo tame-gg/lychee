@@ -49,6 +49,12 @@ pid 5120, instance `3f9c2a7e…`, uid 501, capabilities `link_counters`+`keep_ad
 `en0` and `en7`). Override any of it through the options (`os`, `arch`, `auth`, `capabilities`,
 `adapters`, `skipped`, `clientPid`, `tunName`, `supportedProtocols`, `capture`, …).
 
+The `tun` the fake reports follows the real helper. With `keep_adapter_on_off` (the macOS default)
+and capture available, the utun (`utun5`) is open from startup, stays open through `off`, an
+automatic pause and the `state` event that `quit` sends, and only a failed `on` or the exit removes
+it. Without that capability (pass `capabilities: ['link_counters']` and `tunName: 'lychee-netd'` for
+a Linux or Windows helper) the adapter exists only while merging is on.
+
 ## The clock
 
 The fake takes all time from `FakeClock`. Tests move time themselves:
@@ -183,9 +189,12 @@ LYCHEE_E2E_REAL_NETD=1 LYCHEE_E2E_REAL_NETD_UPLINKS=2 npx playwright test e2e/ne
 
 On Linux, `pkexec` is replaced by a shim that runs the helper through `sudo` with `PKEXEC_UID` set,
 as `pkexec` would, and `XDG_RUNTIME_DIR` points at a private temporary folder. The tests cover the
-`pkexec` launch, `kill -9` followed by Repair network, capability mode (a `setcap` copy like the one
-the deb and rpm install), the AppImage's copy staged outside its FUSE mount, and a second controller
-that reattaches to the helper the first one left running. On macOS the one-time setup runs through
+`pkexec` launch, `kill -9` of the helper while merging (which must leave the source-address rules
+behind) followed by Repair network (whose new helper removes them as it starts), capability mode (a
+`setcap` copy like the one the deb and rpm install), the AppImage's copy staged outside its FUSE
+mount, and a second controller that reattaches to the same helper process and instance after the
+first one "died": its connection and the read end of the helper's stderr pipe are closed together,
+as when Lychee is killed, and the helper must still be running. On macOS the one-time setup runs through
 `sudo` instead of the administrator prompt; the tests cover the setup, the `sudo -n` launch, a setup
 started by the switch, reattaching, and the removal. The first test on each system also checks that
 merging carries traffic: with two or more usable uplinks autopause must arm and every uplink must
