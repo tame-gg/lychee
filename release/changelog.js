@@ -6,9 +6,11 @@
  * `kind` is one of new, faster, improved or fixed; `text` may wrap `code` in backticks.
  * A release after v0.1.3 that changes the network helper replaces it (the helper's version is a
  * hash of its source, scripts/netd-version.mjs, and Lychee runs only its own), so its release notes
- * end with a line on when combining asks for an administrator password (NETD_RELEASE_NOTE in
- * scripts/release-notes.mjs, which compares the helper with the releases a Mac may update from).
- * An entry need not say it again.
+ * end with a line on when combining may ask for an administrator password (NETD_RELEASE_NOTE in
+ * scripts/release-notes.mjs, which compares the helper with that of the previous release that is
+ * not a pre-release and of the pre-releases since). An entry need not say it again. v0.1.3's
+ * helper carries Lychee's version instead, which is why its entry says that every update asks, and
+ * the release after it always gets that line. Entries of published releases stay as they shipped.
  */
 ;(function (root) {
   'use strict'
@@ -20,7 +22,7 @@
         {
           kind: 'new',
           title: 'Combine connections',
-          text: 'The Network page can send traffic from every app over all of your connections at once, on Mac and Linux. Combining is off until you turn it on. On Mac, setting up its network helper the first time asks for an administrator password, and a Lychee update asks again only when it changes the network helper. The Linux AppImage asks each time Lychee starts the helper; deb and rpm installs need nothing extra once you are in the `lychee` group, which installing them with `sudo` does from your next login. The virtual adapter it adds stays hidden.'
+          text: 'The Network page can send traffic from every app over all of your connections at once, on Mac and Linux. Combining is off until you turn it on. On Mac, setting up its network helper the first time asks for an administrator password, and so does updating it after each Lychee update. The Linux AppImage asks each time Lychee starts the helper; deb and rpm installs need nothing extra once you are in the `lychee` group, which installing them with `sudo` does from your next login. The virtual adapter it adds stays hidden.'
         },
         {
           kind: 'improved',

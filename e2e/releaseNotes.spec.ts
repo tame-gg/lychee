@@ -161,13 +161,13 @@ test('the shipped changelog has an entry for the current version @smoke', () => 
   expect(run.status).toBe(0)
   expect(run.stdout).toMatch(/^- \*\*/m)
   expect(run.stdout).not.toContain('each time merging starts')
-  // The Mac asks at setup and after an update that changes the helper, not every time combining
+  // The Mac asks at setup and after an update that replaces the helper, not every time combining
   // starts.
   expect(run.stdout).not.toContain('On Mac and the Linux AppImage, turning it on asks')
 })
 
 const NETD_NOTE =
-  'On Mac, combining connections asks once for an administrator password after this update, to set up or update the network helper. The Linux AppImage asks each time Lychee starts the helper; deb and rpm installs need nothing extra once you are in the `lychee` group, which installing them with `sudo` does from your next login.'
+  'On Mac, combining connections may ask once for an administrator password after this update, to set up or update the network helper. The Linux AppImage asks each time Lychee starts the helper; deb and rpm installs need nothing extra once you are in the `lychee` group, which installing them with `sudo` does from your next login.'
 
 // The commits and tags made here must not depend on, or run anything from, the git configuration
 // of the machine running the tests.
@@ -176,11 +176,16 @@ const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSY
 /** A repository whose history is a series of releases, each tagged, with the release scripts
  * and a helper source of its own. `release` commits the helper source it is given, tags it, and
  * returns the release's --changelog notes and what the script said on stderr, as the release
- * workflow runs it on the tag's checkout. */
+ * workflow runs it on the tag's checkout. An `unhashed` release is one from before the helper
+ * was versioned by its source: its tree has no scripts/netd-version.mjs, as v0.1.3's has none. */
 function releaseHistory(
   root: string,
   versions: string[]
-): (version: string, helper: string) => { notes: string; stderr: string } {
+): (
+  version: string,
+  helper: string,
+  options?: { unhashed?: boolean }
+) => { notes: string; stderr: string } {
   const script = prepareRelease(root, [])
   writeChangelog(root, versions)
   const git = (...args: string[]): string =>
@@ -190,8 +195,9 @@ function releaseHistory(
       { cwd: root, env: gitEnv, encoding: 'utf8' }
     )
   git('init', '-q')
-  return (version, helper) => {
+  return (version, helper, { unhashed = false } = {}) => {
     for (const [path, content] of Object.entries({
+      'package.json': `{ "version": "${version}" }\n`,
       'native/netd/go.mod': 'module example.com/netd\n\ngo 1.27\n',
       'native/netd/cmd/lychee-netd/main.go': `package main\n\n// ${helper}\nfunc main() {}\n`
     })) {
@@ -199,6 +205,7 @@ function releaseHistory(
       writeFileSync(join(root, path), content)
     }
     git('add', '-A')
+    if (unhashed) git('rm', '-q', '--cached', 'scripts/netd-version.mjs')
     git('commit', '-q', '--no-verify', '--allow-empty', '-m', version)
     git('tag', `v${version}`)
     const run = spawnSync(process.execPath, [script, `v${version}`, '--changelog'], {
@@ -212,9 +219,9 @@ function releaseHistory(
 
 // The helper's version is a hash of its source, and Lychee runs only the helper it was built with,
 // so updating replaces a Mac's helper, at the price of an administrator password, only when the
-// source changed. A Mac comes from the latest release that is not a pre-release, or a pre-release
-// since then.
-test('only a release that changes the network helper says a Mac asks for a password', () => {
+// source changed. The notes compare with the latest release that is not a pre-release and the
+// pre-releases since then.
+test('only a release that changes the network helper says a Mac may ask for a password', () => {
   const root = test.info().outputPath('release-netd')
   try {
     const release = releaseHistory(root, [
@@ -239,7 +246,8 @@ test('only a release that changes the network helper says a Mac asks for a passw
       return true
     }
     // v0.1.2's tree has the helper's source, but no release before v0.1.3 shipped the helper, and
-    // v0.1.3's own entry explains the prompts.
+    // v0.1.3's own entry explains the prompts. Here v0.1.3's helper is versioned by its source,
+    // unlike the real one's (the next test).
     expect(says('0.1.2', 'a')).toBe(false)
     expect(says('0.1.3', 'a')).toBe(false)
     expect(says('0.1.4', 'a')).toBe(false)
@@ -254,6 +262,20 @@ test('only a release that changes the network helper says a Mac asks for a passw
     expect(says('0.4.0', 'c')).toBe(true)
   } finally {
     // Like the prepared releases above: the copied scripts must not stay where eslint finds them.
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// v0.1.3 shipped its helper with Lychee's version, so the release after it replaces that helper
+// whatever it changes, and the releases after that only when the helper changes.
+test('the release after v0.1.3 says a Mac may ask, even with the same helper source', () => {
+  const root = test.info().outputPath('release-netd-first')
+  try {
+    const release = releaseHistory(root, ['0.1.5', '0.1.4', '0.1.3'])
+    expect(release('0.1.3', 'a', { unhashed: true }).notes).not.toContain(NETD_NOTE)
+    expect(release('0.1.4', 'a').notes).toContain(NETD_NOTE)
+    expect(release('0.1.5', 'a').notes).not.toContain(NETD_NOTE)
+  } finally {
     rmSync(root, { recursive: true, force: true })
   }
 })
@@ -280,10 +302,8 @@ test('v0.1.3, the first release with the network helper, explains its prompts on
   )
   expect(run.status).toBe(0)
   expect(run.stdout).toContain('Combine connections')
-  expect(run.stdout).toContain(
-    'and a Lychee update asks again only when it changes the network helper'
-  )
-  expect(run.stdout).not.toContain('after each Lychee update')
+  // As v0.1.3 shipped: its helper carries Lychee's version, so every update replaces it.
+  expect(run.stdout).toContain('and so does updating it after each Lychee update')
   // No Mac has a helper to update yet, so the note for later releases would only repeat the entry.
   expect(run.stdout).not.toContain(NETD_NOTE)
 })
