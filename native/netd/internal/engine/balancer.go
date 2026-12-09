@@ -109,6 +109,14 @@ func classify(err error) dialClass {
 		return dialClass{rep: repNetUnreachable, retry: true, linkDown: true}
 	case is(wsaeNetUnreach, syscall.ENETUNREACH):
 		return dialClass{rep: repNetUnreachable, retry: true, linkDown: true}
+	case errors.Is(err, syscall.ENODEV), errors.Is(err, syscall.ENXIO):
+		// The socket was bound to an interface index with no interface
+		// behind it: Linux fails the connect with ENODEV, macOS fails
+		// IP_BOUND_IF with ENXIO. The adapter is gone, or is back under a new
+		// index that the next rescan gives the slot, so the flow moves to
+		// another adapter meanwhile. Winsock never returns these two: on
+		// Windows they are Go's invented values, so nothing matches here.
+		return dialClass{rep: repNetUnreachable, retry: true, linkDown: true}
 	case is(wsaeHostUnreach, syscall.EHOSTUNREACH), is(wsaeTimedOut, syscall.ETIMEDOUT):
 		return dialClass{rep: repHostUnreachable, retry: true}
 	case is(wsaeConnRefused, syscall.ECONNREFUSED):
@@ -137,9 +145,10 @@ func (b *Balancer) DialTCP(ctx context.Context, host string, port int) (net.Conn
 			return nil, nil, f, &dialError{rep: rep, err: lastErr}
 		}
 		tried[sl.key] = struct{}{}
+		a := sl.addr.Load()
 		d := net.Dialer{
-			LocalAddr: &net.TCPAddr{IP: sl.ip(f)},
-			Control:   nics.ForceEgress(sl.Index, f == Fam6),
+			LocalAddr: &net.TCPAddr{IP: a.ip(f)},
+			Control:   nics.ForceEgress(a.index, f == Fam6),
 			Timeout:   b.ConnectTimeout,
 			KeepAlive: 30 * time.Second,
 		}
