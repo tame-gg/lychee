@@ -1,13 +1,15 @@
-import { execFile } from 'node:child_process'
+import { execFile, type ChildProcess } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { connect, Socket } from 'node:net'
 import { join } from 'node:path'
+import type { Readable } from 'node:stream'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { DEFAULT_MERGE_SETTINGS } from '../../src/shared/mergeSettings'
 import type { MergeAdapter, MergeSettings, MergeState } from '../../src/shared/types'
 import type {
   ExistingHelper,
   HelperEnvironment,
+  HelperProcess,
   InstallResult,
   LaunchedHelper,
   Launcher,
@@ -441,9 +443,27 @@ export class RecordingLauncher implements Launcher {
   }
 }
 
+// Lychee's end of the stderr pipe of a helper it launched. Only Lychee holds it (Node opens it
+// close-on-exec, and sudo and pkexec pass the helper the other end), so it closes when Lychee dies,
+// and the helper's next log line then has no reader. The launcher keeps its child process private,
+// so this reaches into it, and throws rather than do nothing should the pipe no longer be there.
+function stderrPipe(helper: HelperProcess): Readable {
+  const pipe = (helper as unknown as { child?: ChildProcess }).child?.stderr
+  if (!pipe) {
+    throw new Error(`the launched process ${helper.pid ?? '?'} has no stderr pipe to close`)
+  }
+  return pipe
+}
+
 // Connections the test can cut, as when Lychee dies without sending quit. Every later connect is
-// refused, so the controller cannot reconnect either.
-export function severable(): { connect: SocketFactory; sever: () => void } {
+// refused, so the controller cannot reconnect either. A dead Lychee also stops reading the stderr
+// of the helpers it launched: sever(launched) closes those pipes before the connections, so the
+// line a helper logs when it sees its connection drop is written with nobody reading, as after a
+// real crash.
+export function severable(): {
+  connect: SocketFactory
+  sever: (launched?: readonly LaunchedHelper[]) => void
+} {
   const sockets: Socket[] = []
   let severed = false
   return {
@@ -459,7 +479,9 @@ export function severable(): { connect: SocketFactory; sever: () => void } {
       )
       return socket
     },
-    sever: () => {
+    sever: (launched = []) => {
+      const pipes = launched.map(({ process: helper }) => stderrPipe(helper))
+      for (const pipe of pipes) pipe.destroy()
       severed = true
       for (const socket of sockets) socket.destroy()
     }

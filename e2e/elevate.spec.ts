@@ -43,6 +43,7 @@ import {
 import {
   mountOf,
   needsStaging,
+  othersCanReplace,
   parseMountinfo,
   stageHelper
 } from '../src/main/network/merge/linuxStage'
@@ -270,7 +271,9 @@ test.describe('pkexec', () => {
       mkdirSync(join(root, 'build', 'netd', 'linux-x64'), { recursive: true })
       mkdirSync(join(root, 'path'))
       mkdirSync(join(root, 'fixed'))
-      mkdirSync(join(root, 'run'))
+      // 0700, as logind makes $XDG_RUNTIME_DIR: with the default mode a umask of 002 would leave
+      // it group-writable, and staging the AppImage's helper there would be refused.
+      mkdirSync(join(root, 'run'), { mode: 0o700 })
       writeFileSync(
         helper,
         [
@@ -511,6 +514,43 @@ test.describe('staging the helper outside an AppImage', () => {
     expect(staged).toBe(join(root, 'cache', 'lychee', 'helper', 'lychee-netd-0.2.0'))
     expect(statSync(join(root, 'cache', 'lychee', 'helper')).mode & 0o777).toBe(0o700)
     expect(readFileSync(staged)).toEqual(readFileSync(source))
+  })
+
+  test('a cache directory other members of its group can write is refused', async () => {
+    // umask 002 and a shared primary group leave ~/.cache like this. Another member could rename
+    // the chain away after the check and put their own binary where pkexec runs it as root.
+    const noexec = `${rootMount}2 1 0:30 / ${join(root, 'run')} rw,nosuid,nodev,noexec - tmpfs tmpfs rw\n`
+    const cache = join(root, 'cache')
+    mkdirSync(cache)
+    chmodSync(cache, 0o775)
+    const env = { XDG_RUNTIME_DIR: join(root, 'run'), XDG_CACHE_HOME: cache }
+    await expect(stageHelper(source, '0.2.0', env, version, noexec)).rejects.toThrow(
+      `${cache} is writable by other users`
+    )
+    expect(existsSync(join(cache, 'lychee'))).toBe(false)
+    chmodSync(cache, 0o777)
+    await expect(stageHelper(source, '0.2.0', env, version, noexec)).rejects.toThrow(
+      `${cache} is writable by other users`
+    )
+    // The sticky bit lets only an entry's owner rename it, as in /tmp.
+    chmodSync(cache, 0o1777)
+    const staged = await stageHelper(source, '0.2.0', env, version, noexec)
+    expect(staged).toBe(join(cache, 'lychee', 'helper', 'lychee-netd-0.2.0'))
+  })
+
+  test('group write is allowed only on a sticky directory or one of root and group 0', () => {
+    const user = 1000
+    expect(othersCanReplace({ mode: 0o40755, uid: user, gid: 100 })).toBe(false)
+    expect(othersCanReplace({ mode: 0o40700, uid: user, gid: 100 })).toBe(false)
+    expect(othersCanReplace({ mode: 0o40775, uid: user, gid: 100 })).toBe(true)
+    // Nothing tells a group that holds only this user from a shared one.
+    expect(othersCanReplace({ mode: 0o42775, uid: user, gid: user })).toBe(true)
+    expect(othersCanReplace({ mode: 0o40757, uid: user, gid: 100 })).toBe(true)
+    expect(othersCanReplace({ mode: 0o41775, uid: user, gid: 100 })).toBe(false)
+    expect(othersCanReplace({ mode: 0o41777, uid: 0, gid: 0 })).toBe(false)
+    expect(othersCanReplace({ mode: 0o40775, uid: 0, gid: 0 })).toBe(false)
+    expect(othersCanReplace({ mode: 0o40775, uid: 0, gid: 100 })).toBe(true)
+    expect(othersCanReplace({ mode: 0o40777, uid: 0, gid: 0 })).toBe(true)
   })
 
   test('a link, a FUSE directory, a wrong version or an odd version name is refused', async () => {

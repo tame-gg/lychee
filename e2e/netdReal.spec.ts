@@ -97,6 +97,8 @@ import {
 const BUILD_TIMEOUT_MS = 10 * 60_000
 const SETTLE_TIMEOUT_MS = 45_000
 const STOP_TIMEOUT_MS = 10_000
+// How long a helper whose client went away without quit keeps serving (spec 10.3).
+const HELPER_GRACE_MS = 10_000
 const PARALLEL_DOWNLOADS = 8
 const DOWNLOAD_SECONDS = 20
 const MIN_UPLINKS = Math.max(1, Number(process.env.LYCHEE_E2E_REAL_NETD_UPLINKS ?? '1') || 1)
@@ -258,6 +260,53 @@ async function checkStopped(session: Session, pid: number, adapter: string): Pro
   expect(await httpStatus(), 'HTTPS with the helper gone').toBe('200')
 }
 
+// The launched process exited 0, as the helper does after its shutdown sequence (spec 10.4): sudo
+// and pkexec pass on the helper's exit, and a helper killed by a signal, such as SIGPIPE from a
+// stderr nobody reads, shows that signal here instead.
+async function checkExitedCleanly(session: Session): Promise<void> {
+  for (const { process: launched } of session.launcher.launched) {
+    const exit = launched.exit ?? (await within(launched.exited, STOP_TIMEOUT_MS))
+    expect(exit, `exit of the launched process ${launched.pid ?? '?'}`).toEqual({
+      code: 0,
+      signal: null
+    })
+  }
+}
+
+// Lychee dies without sending quit while it merges: its control connections and its end of the
+// helper's stderr pipe close together. The helper sees the connection drop, logs it to that
+// stderr and starts its grace period. It must still be running a second later.
+async function lycheeDies(
+  lab: Lab,
+  session: Session,
+  link: ReturnType<typeof severable>,
+  pid: number
+): Promise<void> {
+  link.sever(session.launcher.launched)
+  await expect.poll(() => session.controller.state().status).toBe('reconnecting')
+  await sleep(1000)
+  expect(
+    processGone(pid),
+    `helper ${pid} outlives the Lychee that launched it; ${lab.lines.slice(-10).join('\n')}`
+  ).toBe(false)
+}
+
+// A controller as a Lychee that is about to die makes one. A dead Lychee never stops its helper,
+// so this controller keeps trying to reconnect for longer than the test runs: it must not end the
+// helper by giving up on it.
+function doomedSession(
+  lab: Lab,
+  name: string,
+  launcher: NativeLauncher
+): { session: Session; link: ReturnType<typeof severable> } {
+  const link = severable()
+  const session = lab.session(name, launcher, {
+    connect: link.connect,
+    timing: { graceMs: 120_000 }
+  })
+  return { session, link }
+}
+
 // A Lychee that dies without sending quit leaves its helper serving through its grace period (spec
 // 10.3). The next Lychee, with the switch saved on, reattaches to that helper: no launch, so no
 // prompt, and the same instance.
@@ -266,13 +315,7 @@ async function checkReattach(
   makeLauncher: () => NativeLauncher,
   controlPath: string
 ): Promise<void> {
-  const link = severable()
-  // A dead Lychee never stops its helper, so the first controller keeps trying to reconnect for
-  // longer than the test runs.
-  const first = lab.session('first', makeLauncher(), {
-    connect: link.connect,
-    timing: { graceMs: 120_000 }
-  })
+  const { session: first, link } = doomedSession(lab, 'first', makeLauncher())
   await first.controller.start()
   await first.controller.setMerging(true)
   const on = first.controller.state()
@@ -280,11 +323,9 @@ async function checkReattach(
   expect(first.launcher.launched).toHaveLength(1)
   const pid = helperPid(lab, on)
   const instance = on.helper?.instance
-  link.sever()
-  await expect.poll(() => first.controller.state().status).toBe('reconnecting')
-  // The helper sees the connection drop and starts its grace period. Until it has, it would
-  // answer a new hello with busy.
-  await sleep(1000)
+  expect(instance, lab.explain(on)).toBeTruthy()
+  // Until the helper has started its grace period, it would answer a new hello with busy.
+  await lycheeDies(lab, first, link, pid)
 
   const second = lab.session('second', makeLauncher(), { settings: { enabled: true } })
   await second.controller.start()
@@ -303,9 +344,45 @@ async function checkReattach(
   await expect
     .poll(() => processGone(pid), { message: `helper ${pid} exits`, timeout: STOP_TIMEOUT_MS })
     .toBe(true)
+  await checkExitedCleanly(first)
   await expect
     .poll(() => captureRoutes(), { message: 'capture routes left', timeout: STOP_TIMEOUT_MS })
     .toEqual([])
+}
+
+// A Lychee that dies and is not started again leaves its helper to finish its grace period, run
+// its shutdown sequence and exit 0 by itself (spec 10.3 rule 5): its adapter and routes go, and on
+// Linux its policy rules, which only that sequence or a later helper removes.
+async function checkGraceShutdown(lab: Lab, makeLauncher: () => NativeLauncher): Promise<void> {
+  const { session, link } = doomedSession(lab, 'lychee', makeLauncher())
+  await session.controller.start()
+  await session.controller.setMerging(true)
+  const on = session.controller.state()
+  expect(on.status, lab.explain(on)).toBe('on')
+  expect(session.launcher.launched).toHaveLength(1)
+  const pid = helperPid(lab, on)
+  const tun = tunName(lab, on)
+  await expect.poll(() => routesVia(tun)).toEqual(expect.arrayContaining(CAPTURE_ROUTES))
+  if (process.platform === 'linux') {
+    expect(await policyRules(), 'policy rules while merging').not.toEqual([])
+  }
+
+  await lycheeDies(lab, session, link, pid)
+  await expect
+    .poll(() => processGone(pid), {
+      message: `helper ${pid} exits once its grace period is over`,
+      timeout: HELPER_GRACE_MS + STOP_TIMEOUT_MS
+    })
+    .toBe(true)
+  await checkExitedCleanly(session)
+  await expect
+    .poll(() => adapterExists(tun), { message: `${tun} is removed`, timeout: STOP_TIMEOUT_MS })
+    .toBe(false)
+  expect(await captureRoutes(), 'capture routes left after the grace period').toEqual([])
+  if (process.platform === 'linux') {
+    expect(await policyRules(), 'policy rules left after the grace period').toEqual([])
+  }
+  expect(await httpStatus(), 'HTTPS with the helper gone').toBe('200')
 }
 
 function sha256(path: string): string {
@@ -440,7 +517,12 @@ test.describe('Linux', () => {
     await checkStopped(session, pid, LINUX_TUN)
   })
 
-  test('kill -9: the helper is reported stopped, and Repair network clears what it left', async ({
+  // The TUN adapter and its routes go with a helper that dies; its policy rules stay (spec 10.5).
+  // The helper Repair network starts removes them as it starts, before its control socket exists
+  // and so before Repair network's `cleanup` reaches it. `cleanup` itself is checked with a rule of
+  // exactly the shape the helper owns, added while that helper runs: the next Repair network, sent
+  // to the same helper, removes it.
+  test('kill -9: the helper is reported stopped, and the helper Repair network starts clears what it left', async ({
     lab
   }) => {
     const session = lab.session('controller', pkexecLauncher(lab))
@@ -451,6 +533,7 @@ test.describe('Linux', () => {
     expect(on.status, lab.explain(on)).toBe('on')
     const pid = helperPid(lab, on)
     await expect.poll(() => routesVia(LINUX_TUN)).toEqual(expect.arrayContaining(CAPTURE_ROUTES))
+    expect(await policyRules(), 'policy rules while merging').not.toEqual([])
 
     const mark = pushes.mark()
     await sudoOk(['kill', '-KILL', String(pid)])
@@ -463,15 +546,58 @@ test.describe('Linux', () => {
       settings: { enabled: true }
     })
     expect(processGone(pid)).toBe(true)
-    lab.log('test')(`policy rules after the crash: ${(await policyRules()).join(' | ') || 'none'}`)
+    const left = await policyRules()
+    lab.log('test')(`policy rules after the crash: ${left.join(' | ') || 'none'}`)
     lab.log('test')(`HTTPS after the crash: ${await httpStatus()}`)
+    expect(left, 'kill -9 leaves the policy rules behind').not.toEqual([])
 
+    // Repair network is available only with the switch off, so it goes off first, as the user
+    // would turn it.
+    await controller.setMerging(false)
+    const repairMark = lab.lines.length
     await controller.repair()
     expect(session.launcher.calls, 'Repair network started a new helper').toBe(2)
+    // What the startup cleanup removes is logged to stderr only, which the launcher reads, and
+    // before the control socket exists, so before the controller logs its session ready. The
+    // lines of a `cleanup` command come later: after session ready, as Repair network sends it
+    // only then. Lines from before Repair network, such as the first helper's, are left out.
+    const repairLines = lab.lines.slice(repairMark)
+    const repairLog = repairLines.join('\n')
+    const ready = repairLines.findIndex((line) => line.includes(' controller: session ready ('))
+    const removed = repairLines.findIndex((line) =>
+      / launcher: cleanup: removed ip -[46] rule pref 3270[01] /.test(line)
+    )
+    expect(ready, `the repairing session is ready; ${repairLog}`).not.toBe(-1)
+    expect(removed, `the repairing helper removes the rules; ${repairLog}`).not.toBe(-1)
+    expect(removed, `the repairing helper removes them as it starts; ${repairLog}`).toBeLessThan(
+      ready
+    )
     expect(await policyRules(), 'policy rules left after Repair network').toEqual([])
     expect(await captureRoutes(), 'capture routes left after Repair network').toEqual([])
     expect(await adapterExists(LINUX_TUN)).toBe(false)
     expect(await httpStatus(), 'HTTPS after Repair network').toBe('200')
+
+    // Protocol 108 (0x6c) marks the rules the helper adds, and the only ones it removes.
+    const rule = 'pref 32700 from all lookup main suppress_prefixlength 1 protocol 108'
+    await sudoOk(['ip', '-4', 'rule', 'add', ...rule.split(' ')])
+    expect(await policyRules(), 'the rule the test added').toHaveLength(1)
+    const before = lab.lines.length
+    await controller.repair()
+    expect(session.launcher.calls, 'Repair network reused the running helper').toBe(2)
+    expect(await policyRules(), 'policy rules left after cleanup').toEqual([])
+    await expect
+      .poll(
+        () =>
+          lab.lines
+            .slice(before)
+            .some((line) =>
+              line.includes(
+                'cleanup: removed ip -4 rule pref 32700 from all lookup main suppress_prefixlength 1'
+              )
+            ),
+        { message: 'cleanup logs the rule it removed' }
+      )
+      .toBe(true)
 
     const repairer = helperPid(lab, controller.state())
     await controller.shutdown()
@@ -612,6 +738,12 @@ test.describe('Linux', () => {
   }) => {
     await checkReattach(lab, () => pkexecLauncher(lab), LINUX_ROOT_CONTROL)
   })
+
+  test('a helper whose Lychee died shuts down by itself when its grace period ends', async ({
+    lab
+  }) => {
+    await checkGraceShutdown(lab, () => pkexecLauncher(lab))
+  })
 })
 
 test.describe('macOS', () => {
@@ -727,6 +859,13 @@ test.describe('macOS', () => {
     // Nothing is installed, so turning the switch on runs the setup step first, as in the app.
     await checkReattach(lab, () => macLauncher(lab), MAC_CONTROL)
     expect(lab.logged('first: setting up the network helper'), lab.lines.join('\n')).toBe(true)
+    await uninstall(macLauncher(lab))
+  })
+
+  test('a helper whose Lychee died shuts down by itself when its grace period ends', async ({
+    lab
+  }) => {
+    await checkGraceShutdown(lab, () => macLauncher(lab))
     await uninstall(macLauncher(lab))
   })
 })
