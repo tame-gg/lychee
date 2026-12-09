@@ -17,6 +17,21 @@
 
   root.LycheeChangelog = [
     {
+      version: 'v0.1.4',
+      items: [
+        {
+          kind: 'new',
+          title: 'Combine connections on Windows',
+          text: 'Windows 10 and 11 (x64) can now send traffic from every app over all of your connections at once, as Mac and Linux can. Setting up the network helper asks once through a User Account Control prompt; after that Lychee starts it without asking. Windows on ARM is not supported yet.'
+        },
+        {
+          kind: 'improved',
+          title: 'Fewer password prompts on Mac',
+          text: 'The network helper now has a version of its own, so a Lychee update asks for the administrator password only when it changes the helper.'
+        }
+      ]
+    },
+    {
       version: 'v0.1.3',
       items: [
         {
