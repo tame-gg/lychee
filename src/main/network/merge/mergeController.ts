@@ -122,6 +122,12 @@ type Adoption =
 // setup step.
 type Intent = 'repair' | 'merge' | 'merge_interactive'
 
+// A Set up or Remove network helper request, from when it is asked for until it settles.
+interface HelperRequest {
+  kind: 'setup' | 'remove'
+  done: Promise<void>
+}
+
 const STATS_INTERVAL_MS = 1000
 const ADOPT_CONNECT_MS = 1000
 // How much longer than its grace period a helper from the last session gets to stop by itself.
@@ -213,12 +219,17 @@ export class MergeController {
   private gate: Promise<NetdClient | null> | null = null
   // The running gate may run the setup step, because the user asked for combining.
   private gateInteractive = false
-  // Set up and Remove, each from the request until it settles. Each waits for one of the other
-  // kind that was asked for first, so their administrator prompts never run at the same time.
-  private setup: Promise<void> | null = null
-  private removing: Promise<void> | null = null
+  // Set up and Remove requests not yet settled, oldest first. Each waits for the one before it,
+  // so their administrator prompts never overlap and take effect in the order asked for.
+  private readonly requests: HelperRequest[] = []
+  // The launcher's setup step while it runs, whether Set up or a start asked for it. Anyone else
+  // who needs it gets this one's result, so only one install prompt is ever shown.
+  private installing: Promise<InstallResult> | null = null
   // The helper is being stopped and removed; a start waits for that.
   private removal: Promise<void> | null = null
+  // Counts switch changes and Removes. A switch-on still waiting, for a removal or for the
+  // Tailscale check, gives way to any later one, so the last thing asked for decides the switch.
+  private switchChanges = 0
   private pendingOn = 0
   private refreshing = false
   private sessionReady = false
@@ -299,6 +310,7 @@ export class MergeController {
 
   async setMerging(on: boolean): Promise<void> {
     if (this.shuttingDown) return
+    const asked = ++this.switchChanges
     if (!on) {
       this.exitNodeBlocked = false
       this.log('merging disabled')
@@ -306,7 +318,18 @@ export class MergeController {
       await this.disable()
       return
     }
-    if (await this.exitNodeActive()) {
+    // A Remove asked for before this ends first, so the start then finds the helper gone and
+    // offers the setup as any switch-on would. Waiting here, not in the start, keeps the removal
+    // (which waits for starts) from waiting for this.
+    const removing = this.requests.findLast((request) => request.kind === 'remove')
+    if (removing) {
+      this.log('merging asked for: waiting for the network helper to be removed first')
+      await removing.done.catch(() => undefined)
+      if (this.replaced(asked)) return
+    }
+    const exitNode = await this.exitNodeActive()
+    if (this.replaced(asked)) return
+    if (exitNode) {
       this.log('merging refused: tailscale exit node')
       await this.blockForExitNode()
       return
@@ -380,25 +403,38 @@ export class MergeController {
   // after a Lychee update changed it. That asks for an administrator password. Combining then
   // starts if the switch is on. A failure is reported through the status, as for a launch. While
   // a helper is in session, the switch and the status stay as they are and a failure is logged.
-  // A removal asked for first ends before the setup starts.
+  // A removal asked for first ends before the setup starts, and a setup step that a start the
+  // switch asked for is already running is shared, not shown a second time.
   async installHelper(): Promise<void> {
     if (this.shuttingDown) return
     if (!this.options.launcher.install) throw new Error('The network helper needs no setup here')
-    // A second request while one runs gets its outcome, not a second prompt.
-    if (this.setup) return this.setup
-    const setup = this.setUpAndStart(this.removing)
-    this.setup = setup
-    try {
-      await setup
-    } finally {
-      if (this.setup === setup) this.setup = null
-    }
+    return this.request('setup', (before) => this.setUpAndStart(before))
   }
 
-  private async setUpAndStart(removing: Promise<void> | null): Promise<void> {
-    // A removal asked for first ends before this prompt appears, so the two prompts and their
-    // statuses never interleave. Whether it worked does not matter here.
-    await removing?.catch(() => undefined)
+  // Queues a Set up or Remove behind the newest request not yet settled. Right behind one of its
+  // own kind it gets that one's prompt and outcome; otherwise it waits its turn, so Set up,
+  // Remove, Set up shows three prompts in that order and ends set up. A request only ever joins
+  // the newest one, so nothing asked for later can undo it before it runs.
+  private request(
+    kind: HelperRequest['kind'],
+    run: (before: Promise<void> | null) => Promise<void>
+  ): Promise<void> {
+    const newest = this.requests.at(-1)
+    if (newest?.kind === kind) return newest.done
+    const request: HelperRequest = { kind, done: run(newest?.done ?? null) }
+    this.requests.push(request)
+    const settled = (): void => {
+      const index = this.requests.indexOf(request)
+      if (index >= 0) this.requests.splice(index, 1)
+    }
+    void request.done.then(settled, settled)
+    return request.done
+  }
+
+  private async setUpAndStart(before: Promise<void> | null): Promise<void> {
+    // The removal asked for before this ends before this prompt appears, so the two prompts and
+    // their statuses never interleave. Whether it worked does not matter here.
+    await before?.catch(() => undefined)
     if (this.shuttingDown) return
     // A helper already in session keeps running through the setup, and its status stays shown.
     if (!this.session()) {
@@ -436,37 +472,38 @@ export class MergeController {
   }
 
   // Stops the helper and removes what the setup step installed. Combining is switched off, since
-  // it cannot start without the helper. A setup asked for first ends before the removal starts.
-  // Throws when the removal fails.
+  // it cannot start without the helper, and a switch-on asked for later waits for the removal. A
+  // setup asked for first ends before the removal starts. Throws when the removal fails.
   async removeHelper(): Promise<void> {
     const uninstall = this.options.launcher.uninstall
     if (this.shuttingDown) return
     if (!uninstall) throw new Error('The network helper is not installed separately here')
-    // A second request while one runs gets its outcome, not a second prompt.
-    if (this.removing) return this.removing
-    const removing = this.remove(() => uninstall.call(this.options.launcher), this.setup)
-    this.removing = removing
-    try {
-      await removing
-    } finally {
-      if (this.removing === removing) this.removing = null
-    }
+    // Remove turns the switch off, so a switch-on still waiting for an earlier removal gives way.
+    this.switchChanges++
+    return this.request('remove', (before) =>
+      this.remove(() => uninstall.call(this.options.launcher), before)
+    )
   }
 
   private async remove(
     uninstall: () => Promise<RemoveResult>,
-    setup: Promise<void> | null
+    before: Promise<void> | null
   ): Promise<void> {
     this.log('removing the network helper')
     this.exitNodeBlocked = false
     this.commandFailure = null
     await this.saveSettings({ ...this.settings, enabled: false })
-    // A setup asked for first ends before this prompt appears. With the switch now off, it does
-    // not start combining when it succeeds.
-    await setup?.catch(() => undefined)
-    // A start or a reconnect in progress settles first. With the switch off, a start stops before
-    // its next launch or prompt.
-    while (this.gate) await this.gate.catch(() => null)
+    // The setup asked for before this ends before this prompt appears. With the switch now off,
+    // it does not start combining when it succeeds.
+    await before?.catch(() => undefined)
+    // A start or a reconnect in progress settles first, and any setup step still running ends, so
+    // the uninstall prompt never shows beside an install prompt. With the switch off, a start
+    // stops before its next launch or prompt.
+    for (;;) {
+      if (this.gate) await this.gate.catch(() => null)
+      else if (this.installing) await this.installing
+      else break
+    }
     if (this.shuttingDown) return
     const removal = this.stopAndRemove(uninstall)
     // A start asked for from here on waits for the removal, and then finds the helper gone.
@@ -542,6 +579,12 @@ export class MergeController {
       this.log(`tailscale status failed: ${describe(error)}`)
       return false
     }
+  }
+
+  // Lychee is quitting, or a later switch change or Remove has taken the place of the switch-on
+  // that was asked for as change `asked`.
+  private replaced(asked: number): boolean {
+    return this.shuttingDown || asked !== this.switchChanges
   }
 
   // The saved choice goes off, so the switch reads off and the next app start neither launches
@@ -680,7 +723,13 @@ export class MergeController {
   }
 
   private async openSession(intent: Intent): Promise<NetdClient | null> {
-    while (this.removal) await this.removal.catch(() => undefined)
+    // A removal in progress ends first. So does a setup step in progress, so the launch finds
+    // what it installed instead of asking for the setup a second time. Neither waits for a start.
+    for (;;) {
+      if (this.removal) await this.removal.catch(() => undefined)
+      else if (this.installing) await this.installing
+      else break
+    }
     if (this.shuttingDown) return null
     this.setStatus('starting', null)
     let attached: Attached | null = null
@@ -905,7 +954,19 @@ export class MergeController {
     }
   }
 
-  private async setUpHelper(): Promise<InstallResult> {
+  // One setup step at a time, whoever asks: Set up and a start that needs the setup share it, so
+  // a second asker gets the first one's result without a second prompt.
+  private setUpHelper(): Promise<InstallResult> {
+    if (this.installing) return this.installing
+    const installing = this.runSetUp()
+    this.installing = installing
+    void installing.finally(() => {
+      if (this.installing === installing) this.installing = null
+    })
+    return installing
+  }
+
+  private async runSetUp(): Promise<InstallResult> {
     const launcher = this.options.launcher
     if (!launcher.install) {
       return { kind: 'failed', status: 'unsupported', message: 'the network helper needs no setup' }
