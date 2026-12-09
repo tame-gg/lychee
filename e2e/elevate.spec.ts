@@ -271,7 +271,9 @@ test.describe('pkexec', () => {
       mkdirSync(join(root, 'build', 'netd', 'linux-x64'), { recursive: true })
       mkdirSync(join(root, 'path'))
       mkdirSync(join(root, 'fixed'))
-      mkdirSync(join(root, 'run'))
+      // 0700, as logind makes $XDG_RUNTIME_DIR: with the default mode a umask of 002 would leave
+      // it group-writable, and staging the AppImage's helper there would be refused.
+      mkdirSync(join(root, 'run'), { mode: 0o700 })
       writeFileSync(
         helper,
         [
