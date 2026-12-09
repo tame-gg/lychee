@@ -412,6 +412,9 @@ async function filteredMain(out: string): Promise<void> {
     console.log(`${new Date().toISOString()} done: ${done}`)
     save()
   }
+  // Lychee runs inside Electron, which never runs out of work. This plain Node process does when
+  // it waits only on koffi's worker thread (WaitNamedPipeW in verify), and exited mid-verify.
+  const alive = setInterval(() => undefined, 1000)
   try {
     const identity = await windowsIdentity(process.env)
     const layout = windowsHelperLayout(process.env, identity.sid)
@@ -472,6 +475,8 @@ async function filteredMain(out: string): Promise<void> {
     step("exit 0 read from the task's LastTaskResult")
   } catch (error) {
     report.error = describe(error)
+  } finally {
+    clearInterval(alive)
   }
   save()
 }
