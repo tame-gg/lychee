@@ -1,7 +1,7 @@
 import { lstat } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { limitExcludeReason, type NetworkLimitFact } from '../../../shared/mergeLimits'
-import { TAILSCALE_EXIT_NODE_MESSAGE } from '../../../shared/mergeMessages'
+import { OTHER_USER_MESSAGE, TAILSCALE_EXIT_NODE_MESSAGE } from '../../../shared/mergeMessages'
 import {
   DEFAULT_MERGE_SETTINGS,
   validAdapterName,
@@ -22,6 +22,7 @@ import {
   adoptedHelper,
   exitStatus,
   type ExistingHelper,
+  type ExitStatus,
   type FailedLaunch,
   type HelperProcess,
   type InstallResult,
@@ -78,6 +79,9 @@ export interface MergeControllerOptions {
   log?: (line: string) => void
   connect?: SocketFactory
   platform?: NodeJS.Platform
+  // The user Lychee runs as, who owns the control socket of a helper serving it.
+  // process.getuid() unless set.
+  uid?: number
   timing?: Partial<MergeTiming>
   readTailscaleStatus?: () => Promise<string | null>
 }
@@ -86,6 +90,7 @@ export const NO_ADAPTERS_MESSAGE = 'No network connection is available to combin
 export const STOPPED_MESSAGE = 'Helper stopped unexpectedly'
 export const RECONNECTING_MESSAGE = 'Reconnecting to the network helper'
 export const BUSY_MESSAGE = 'Another Lychee is already using the network helper'
+export const REPAIR_SWITCHED_ON_MESSAGE = 'Switch Combine connections off first'
 
 function sameMergeSnapshot(before: MergeState, after: MergeState): boolean {
   const view = (state: MergeState): MergeState => ({ ...state, stateSince: null })
@@ -105,10 +110,12 @@ interface Attached {
   hello: HelloResult
 }
 
-// What is at a control path when no helper could be reattached there, from least to most alive:
-// nothing, a socket file nobody accepts on, or something that accepted the connection.
-type Seen = 'gone' | 'refused' | 'listening'
-const SEEN_ORDER: readonly Seen[] = ['gone', 'refused', 'listening']
+// What is at a control path when no helper could be reattached there: nothing, another account's
+// helper's socket, which this user may not connect to, a socket file nobody accepts on, or
+// something that accepted the connection. In this order, a later one says more about whether this
+// user's own helper still runs, so it counts over an earlier one.
+type Seen = 'gone' | 'other_user' | 'refused' | 'listening'
+const SEEN_ORDER: readonly Seen[] = ['gone', 'other_user', 'refused', 'listening']
 
 type Adoption =
   | ({ kind: 'adopted' } & Attached)
@@ -334,6 +341,9 @@ export class MergeController {
       await this.blockForExitNode()
       return
     }
+    // The exit node an earlier switch-on was refused for is gone, so the status follows the
+    // helper again.
+    this.exitNodeBlocked = false
     this.log('merging enabled')
     await this.saveSettings({ ...this.settings, enabled: true })
     await this.enable('merge_interactive')
@@ -352,7 +362,10 @@ export class MergeController {
     if (!client) return
     if (ipv6 !== undefined) await this.send(client, 'set_ipv6', { mode: next.ipv6 })
     if (patch.autoPause !== undefined) {
-      await this.send(client, 'set_autopause', { enabled: next.autoPause })
+      const enabled = next.autoPause
+      await this.setAutopause(client, enabled, () =>
+        this.send(client, 'set_autopause', { enabled })
+      )
     }
   }
 
@@ -389,7 +402,12 @@ export class MergeController {
     await this.send(client, 'set_weight', { adapter: id, weight })
   }
 
+  // Runs the helper's cleanup of what a crash left behind, only with the switch off. Cleanup runs
+  // only while the helper is off (spec 7.13), so a helper started for it stays off, which is
+  // right for a switch that reads off and wrong for one that reads on. With the switch on, Restart
+  // helper is the page's way to start a helper again.
   async repair(): Promise<void> {
+    if (this.settings.enabled) throw new Error(REPAIR_SWITCHED_ON_MESSAGE)
     const client = await this.ensureSession()
     if (!client) throw new Error(this.message ?? 'The network helper is not available')
     try {
@@ -696,6 +714,43 @@ export class MergeController {
     }
   }
 
+  // Sends set_autopause through `send`. Turning autopause off while the helper has paused itself
+  // leaves merging off (spec 7.8), and only `on` starts it again. With the switch on, combining
+  // is what the user asked for, so `on` follows, and the status reads starting, not off, until
+  // it is answered. The helper's own pause sends its state event only once merging is off, so a
+  // request sent while the helper still read on may be answered after that pause: on counts as
+  // well as paused_auto, and what decides is that the helper reads off once the request is
+  // answered. That is the client's last state event, which for the request's own change comes
+  // before its answer (spec 4.4); this.helperState may by then hold an older status result.
+  private async setAutopause(
+    client: NetdClient,
+    enabled: boolean,
+    send: () => Promise<void>
+  ): Promise<void> {
+    const before = client.lastState?.state
+    const mayPause = before === 'paused_auto' || before === 'on'
+    if (enabled || !this.settings.enabled || !mayPause) return send()
+    this.pendingOn++
+    try {
+      await send()
+      // The switch went off, or Pause by itself back on, while the request was answered: then
+      // `on` is no longer what the user asks for.
+      if (
+        client.lastState?.state === 'off' &&
+        this.settings.enabled &&
+        !this.settings.autoPause &&
+        this.session() === client &&
+        !this.shuttingDown
+      ) {
+        this.log('autopause turned off while paused: turning merging on')
+        await this.turnOn(client)
+      }
+    } finally {
+      this.pendingOn--
+      this.refreshStatus()
+    }
+  }
+
   private ensureSession(intent: Intent = 'repair'): Promise<NetdClient | null> {
     const current = this.session()
     if (current) return Promise.resolve(current)
@@ -742,20 +797,18 @@ export class MergeController {
     // Switched off while it waited: no 'starting' beside a switch that reads off.
     if (this.abandoned(intent)) return this.stopStarting()
     this.setStatus('starting', null)
-    let attached: Attached | null = null
+    let ready: Attached | NetdClient | null = null
     if (!this.helper || this.helper.exit) {
-      const ready = await this.findHelper(find)
-      if (!ready) return null
-      if (ready !== true) attached = ready
+      const found = await this.findHelper(find)
+      if (!found) return null
+      if (found !== true) ready = found
     }
-    let established: Established
-    if (attached) {
-      established = await this.establish(attached.client, attached.hello)
-    } else {
-      const client = await this.connectWithin(this.timing.connectTimeoutMs)
-      if (!client) return null
-      established = await this.establish(client)
-    }
+    ready ??= await this.connectWithin(this.timing.connectTimeoutMs)
+    if (!ready) return null
+    const established =
+      ready instanceof NetdClient
+        ? await this.establish(ready)
+        : await this.establish(ready.client, ready.hello)
     if (established.kind === 'retry') {
       this.setStatus('unavailable', `the network helper did not answer: ${established.message}`)
       return null
@@ -891,6 +944,13 @@ export class MergeController {
         const code = (error as NodeJS.ErrnoException).code
         if (code === 'ENOENT') return 'gone'
         if (code === 'ECONNREFUSED') return 'refused'
+        if (
+          (code === 'EACCES' || code === 'EPERM') &&
+          (await this.ownedByAnotherUser(candidate.path))
+        ) {
+          this.log(`the network helper at ${candidate.path} belongs to another user`)
+          return 'other_user'
+        }
         this.log(`not reattaching to the network helper at ${candidate.path}: ${describe(error)}`)
         return 'listening'
       }
@@ -905,6 +965,21 @@ export class MergeController {
         }
       }
       await sleep(this.timing.connectRetryMs)
+    }
+  }
+
+  // A root helper's control socket belongs to the user it serves, and only they may connect
+  // (spec 2.5), so a socket this user may not connect to and does not own is another account's
+  // helper. Root owns it only while the helper starts, which says nothing about whose it is.
+  private async ownedByAnotherUser(path: string): Promise<boolean> {
+    const uid = this.options.uid ?? process.getuid?.()
+    // A named pipe cannot be looked at without opening it (see socketGone).
+    if (uid === undefined || path.startsWith('\\\\')) return false
+    try {
+      const stat = await lstat(path)
+      return stat.isSocket() && stat.uid !== uid && stat.uid !== 0
+    } catch {
+      return false
     }
   }
 
@@ -937,6 +1012,9 @@ export class MergeController {
       if (found.kind === 'adopted') return found
       if (this.abandoned(intent)) return this.stopStarting()
       if (found.kind === 'refused') return this.fail(found.failure)
+      // Another account's helper holds the lock, not the last session's: no wait ends that, so
+      // the switch goes off.
+      if (found.seen === 'other_user') return this.fail(failed('another_tool', OTHER_USER_MESSAGE))
       const late = Date.now() >= deadline
       // A helper that is shutting down refuses connections while it still holds its lock, so a
       // refused socket counts as gone only once the wait is over.
@@ -1067,15 +1145,14 @@ export class MergeController {
     return client
   }
 
-  private async connectWithin(totalMs: number): Promise<NetdClient | null> {
+  // Connects to the helper this.helper points at. Returns the connection of another helper, with
+  // its hello done, when the launched one exited on its lock and that one could be reattached to.
+  private async connectWithin(totalMs: number): Promise<NetdClient | Attached | null> {
     const deadline = Date.now() + totalMs
     for (;;) {
       const helper = this.helper
       if (!helper || this.shuttingDown) return null
-      if (helper.exit) {
-        this.helperFailed(helper)
-        return null
-      }
+      if (helper.exit) return this.helperFailed(helper)
       try {
         return await this.tryConnect()
       } catch (error) {
@@ -1096,11 +1173,23 @@ export class MergeController {
     }
   }
 
-  private helperFailed(helper: HelperProcess): void {
+  // A launched helper that exited before Lychee reached it. Its exit 4 on the lock can come after
+  // the launch returned, since pkexec and UAC return while their prompt is still up. The helper
+  // holding the lock is then looked for once, as waitForLastHelper does after a launch that exits
+  // 4 at once: this user's that answers now, one busy with another Lychee, or another account's.
+  // There is no wait and relaunch here, which would mean a second prompt.
+  private async helperFailed(helper: HelperProcess): Promise<Attached | null> {
     const exit = helper.exit ?? { code: null, signal: null }
-    const { status, message, selfConflict } = exitStatus(exit, helper.stderr, this.platform)
-    this.showIdle(status, message, selfConflict === true)
+    let failure: ExitStatus = exitStatus(exit, helper.stderr, this.platform)
+    if (failure.selfConflict && this.options.launcher.existing) {
+      const found = await this.adopt()
+      if (found.kind === 'adopted') return found
+      if (found.kind === 'refused') failure = found.failure
+      else if (found.seen === 'other_user') failure = failed('another_tool', OTHER_USER_MESSAGE)
+    }
+    this.showIdle(failure.status, failure.message, failure.selfConflict === true)
     if (this.helper === helper) this.helper = null
+    return null
   }
 
   // `ready` is the hello of a connection adopt() already checked.
@@ -1296,11 +1385,9 @@ export class MergeController {
       this.reapplyOnce(client, 'set_ipv6', { mode: this.settings.ipv6 }, 'set_ipv6')
     }
     if (data.autopause && data.autopause.enabled !== this.settings.autoPause) {
-      this.reapplyOnce(
-        client,
-        'set_autopause',
-        { enabled: this.settings.autoPause },
-        'set_autopause'
+      const enabled = this.settings.autoPause
+      this.once('set_autopause', () =>
+        this.setAutopause(client, enabled, () => this.apply(client, 'set_autopause', { enabled }))
       )
     }
     for (const adapter of data.adapters) {
@@ -1321,12 +1408,17 @@ export class MergeController {
   private reapplyOnce(
     client: NetdClient,
     cmd: Cmd,
-    args: { adapter: string; weight?: number } | { mode: string } | { enabled: boolean },
+    args: { adapter: string; weight?: number } | { mode: string },
     key = `${cmd}:${'adapter' in args ? args.adapter : ''}`
   ): void {
+    this.once(key, () => this.apply(client, cmd, args))
+  }
+
+  // Runs `work` unless the work for the same key has not finished yet.
+  private once(key: string, work: () => Promise<void>): void {
     if (this.reapplying.has(key)) return
     this.reapplying.add(key)
-    void this.apply(client, cmd, args)
+    void work()
       .catch(() => undefined)
       .finally(() => this.reapplying.delete(key))
   }

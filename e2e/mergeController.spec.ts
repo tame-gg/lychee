@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs'
+import { chmodSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createConnection, createServer, Socket } from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { TAILSCALE_EXIT_NODE_MESSAGE } from '../src/shared/mergeMessages'
+import { OTHER_USER_MESSAGE, TAILSCALE_EXIT_NODE_MESSAGE } from '../src/shared/mergeMessages'
 import { DEFAULT_MERGE_SETTINGS } from '../src/shared/mergeSettings'
 import type { MergeSettings, MergeState } from '../src/shared/types'
 import {
@@ -22,6 +22,7 @@ import {
   BUSY_MESSAGE,
   MergeController,
   NO_ADAPTERS_MESSAGE,
+  REPAIR_SWITCHED_ON_MESSAGE,
   STOPPED_MESSAGE,
   type MergeTiming
 } from '../src/main/network/merge/mergeController'
@@ -63,7 +64,10 @@ function wrap(proc: FakeNetdProcess): HelperProcess {
 }
 
 // A launched process the test ends by hand, like a prompt that outlives the launch call.
-function manualProcess(pid: number | null): {
+function manualProcess(
+  pid: number | null,
+  stderr = ''
+): {
   process: HelperProcess
   end: (code: number) => void
 } {
@@ -77,7 +81,7 @@ function manualProcess(pid: number | null): {
         return ended
       },
       exited,
-      stderr: '',
+      stderr,
       kill: () => {}
     },
     end: (code) => {
@@ -118,6 +122,27 @@ function severable(): {
     restore: () => {
       severed = false
     }
+  }
+}
+
+// A listening Unix socket this user may not connect to (EACCES), as another account's helper's
+// control socket is to it. The test owns it, so the controller is told it runs as someone else.
+async function lockedSocket(path: string): Promise<{
+  path: string
+  accepted: () => number
+  close: () => Promise<void>
+}> {
+  let accepted = 0
+  const server = createServer((socket) => {
+    accepted++
+    socket.destroy()
+  })
+  await new Promise<void>((resolve) => server.listen(path, resolve))
+  chmodSync(path, 0)
+  return {
+    path,
+    accepted: () => accepted,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve()))
   }
 }
 
@@ -221,6 +246,7 @@ interface HarnessOptions {
   settings?: Partial<MergeSettings>
   timing?: Partial<MergeTiming>
   platform?: NodeJS.Platform
+  uid?: number
   connect?: (path: string) => Socket
   readTailscaleStatus?: () => Promise<string | null>
 }
@@ -247,6 +273,7 @@ const test = base.extend<{ make: (options?: HarnessOptions) => Harness }>({
         push: (state) => pushes.push(state),
         log: (line) => logs.push(line),
         platform: options.platform ?? 'linux',
+        uid: options.uid,
         connect: options.connect,
         readTailscaleStatus: options.readTailscaleStatus ?? (async () => null),
         timing: {
@@ -688,13 +715,128 @@ test.describe('options', () => {
     expect(h.controller.state().settings).toMatchObject({ ipv6: 'off', excluded: ['en7'] })
   })
 
-  test('repair runs cleanup only while off', async ({ make }) => {
+  test('repair asks for the switch off first, then runs cleanup', async ({ make }) => {
     const h = make()
     await h.controller.start()
     await h.controller.setMerging(true)
-    await expect(h.controller.repair()).rejects.toThrow('cleanup is only allowed while off')
+    const seen = requests(h)
+    await expect(h.controller.repair()).rejects.toThrow(REPAIR_SWITCHED_ON_MESSAGE)
+    expect(seen).toEqual([])
     await h.controller.setMerging(false)
     await expect(h.controller.repair()).resolves.toBeUndefined()
+    expect(seen).toEqual(['off', 'cleanup'])
+  })
+
+  test('after a crash with the switch on, repair starts no helper until the switch is off', async ({
+    make
+  }) => {
+    const h = make()
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    h.launcher.fake.crash()
+    await expect.poll(() => h.status()).toBe('stopped')
+    // A helper started for the repair would stay off while the switch reads on.
+    await expect(h.controller.repair()).rejects.toThrow(REPAIR_SWITCHED_ON_MESSAGE)
+    expect(h.launcher.calls).toBe(1)
+    expect(h.controller.state()).toMatchObject({
+      status: 'stopped',
+      helper: null,
+      settings: { enabled: true }
+    })
+
+    await h.controller.setMerging(false)
+    await h.controller.repair()
+    expect(h.launcher.calls).toBe(2)
+    expect(h.launcher.fake.view.state).toBe('off')
+    expect(h.controller.state()).toMatchObject({ status: 'off', settings: { enabled: false } })
+  })
+
+  test('turning Pause by itself off while paused combines again', async ({ make }) => {
+    const h = make()
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    const fake = h.launcher.fake
+    expect(fake.view.autopause).toBe('armed')
+    expect(fake.autoPause()).toBe(true)
+    await expect.poll(() => h.status()).toBe('paused_auto')
+    const seen = requests(h)
+    const from = h.pushes.length
+
+    await h.controller.setOptions({ autoPause: false })
+    expect(seen).toEqual(['set_autopause', 'on'])
+    expect(fake.view).toMatchObject({ state: 'on', autopause: 'disabled' })
+    expect(h.controller.state()).toMatchObject({
+      status: 'on',
+      helperState: 'on',
+      settings: { enabled: true, autoPause: false }
+    })
+    // Starting, never off, between the pause and merging again.
+    const statuses = h.pushes.slice(from).map((push) => push.status)
+    expect(statuses.filter((status, index) => status !== statuses[index - 1])).toEqual([
+      'paused_auto',
+      'starting',
+      'on'
+    ])
+
+    // Only a helper that paused itself is turned on.
+    await h.controller.setOptions({ autoPause: true })
+    await h.controller.setOptions({ autoPause: false })
+    expect(seen).toEqual(['set_autopause', 'on', 'set_autopause', 'set_autopause'])
+    expect(fake.view.state).toBe('on')
+  })
+
+  test('Pause by itself turned off just as the helper pauses itself combines again', async ({
+    make,
+    netd
+  }) => {
+    const h = make()
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    const fake = h.launcher.fake
+    const seen = requests(h)
+    // The helper is busy answering a status request, so set_autopause waits behind it, as it
+    // would behind the helper's own pause.
+    const status = fake.holdNext('status')
+    fake.setSkipped([])
+    netd.clock.advance(1000)
+    await fake.nextRequest('status')
+    const from = h.pushes.length
+    const setting = h.controller.setOptions({ autoPause: false })
+    // Once the pending promise callbacks have run, Lychee has read the helper as on and sent
+    // set_autopause.
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(h.controller.state().helperState).toBe('on')
+    // The helper pauses itself before it gets to set_autopause, which then leaves it off
+    // rather than paused.
+    expect(fake.autoPause()).toBe(true)
+    status.release()
+    await setting
+    expect(seen).toEqual(['status', 'set_autopause', 'on'])
+    expect(fake.view).toMatchObject({ state: 'on', autopause: 'disabled' })
+    expect(h.status()).toBe('on')
+    expect(h.pushes.slice(from).map((push) => push.status)).not.toContain('off')
+  })
+
+  test('Pause by itself turned off and back on while paused stays paused', async ({ make }) => {
+    const h = make()
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    const fake = h.launcher.fake
+    expect(fake.autoPause()).toBe(true)
+    await expect.poll(() => h.status()).toBe('paused_auto')
+    const seen = requests(h)
+    // The second change is saved before the first is answered, and its set_autopause goes out
+    // only after set_ipv6 is answered, so the helper reads off when the first one is answered.
+    await Promise.all([
+      h.controller.setOptions({ autoPause: false }),
+      h.controller.setOptions({ ipv6: 'off', autoPause: true })
+    ])
+    expect(seen).toEqual(['set_autopause', 'set_ipv6', 'set_autopause'])
+    expect(fake.view).toMatchObject({ state: 'paused_auto', autopause: 'waiting' })
+    expect(h.controller.state()).toMatchObject({
+      status: 'paused_auto',
+      settings: { enabled: true, autoPause: true, ipv6: 'off' }
+    })
   })
 })
 
@@ -922,6 +1064,37 @@ test.describe('reconnect', () => {
       'set_autopause',
       'set_weight'
     ])
+  })
+
+  test('Pause by itself turned off while reconnecting to a paused helper combines once it is back', async ({
+    make,
+    netd
+  }) => {
+    const h = make({ timing: { graceMs: 5000 } })
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    const fake = h.launcher.fake
+    const instance = h.controller.state().helper?.instance
+    expect(fake.autoPause()).toBe(true)
+    await expect.poll(() => h.status()).toBe('paused_auto')
+    fake.setRejectPeers(true)
+    fake.disconnect()
+    await expect.poll(() => h.status()).toBe('reconnecting')
+    await h.controller.setOptions({ autoPause: false })
+    const seen = requests(h)
+    fake.setRejectPeers(false)
+    await expect
+      .poll(() => h.logs.filter((line) => line.startsWith('session ready')).length)
+      .toBe(2)
+    expect(fake.view).toMatchObject({ session: 2, state: 'paused_auto' })
+    // The same instance: the next stats show what differs, and the helper paused itself.
+    netd.clock.advance(1000)
+    await expect.poll(() => fake.view.state).toBe('on')
+    expect(seen).toEqual(['hello', 'subscribe', 'status', 'set_autopause', 'on'])
+    await expect.poll(() => h.status()).toBe('on')
+    expect(fake.view.autopause).toBe('disabled')
+    expect(h.controller.state().helper?.instance).toBe(instance)
+    expect(h.launcher.calls).toBe(1)
   })
 
   test('switching off while reconnecting turns the same helper off once it is back', async ({
@@ -1331,6 +1504,153 @@ test.describe('reattaching', () => {
     expect(h.status()).toBe('off')
     expect(h.stored().enabled).toBe(false)
   })
+
+  const LOCKED_CASES = [
+    {
+      name: 'another user’s helper holding the lock is reported at once, and the switch goes off',
+      theirs: true,
+      ownHelper: false
+    },
+    {
+      name: 'a socket of this user’s that it may not open is still waited for as the last session helper',
+      theirs: false,
+      ownHelper: false
+    },
+    {
+      name: 'this user’s last session helper at another path counts over another user’s socket',
+      theirs: true,
+      ownHelper: true
+    }
+  ]
+  for (const { name, theirs, ownHelper } of LOCKED_CASES) {
+    test(name, async ({ make, netd }) => {
+      test.skip(
+        process.platform === 'win32' || process.getuid?.() === 0,
+        'needs a Unix socket this user may not connect to'
+      )
+      const uid = process.getuid!()
+      const locked = await lockedSocket(`${netd.path}.locked`)
+      try {
+        // The last session's helper, closing every connection before hello as while it stops.
+        if (ownHelper) (await netd.start({ helperVersion: VERSION })).setRejectPeers(true)
+        const h = make({ uid: theirs ? uid + 1 : uid })
+        // As on Linux: this user's own control path first, then the root helper's.
+        h.launcher.existing = async () => [
+          ...(ownHelper ? [{ path: netd.path }] : []),
+          { path: locked.path }
+        ]
+        h.launcher.outcomes = [
+          {
+            kind: 'failed',
+            status: 'another_tool',
+            message: SELF_CONFLICT_MESSAGE,
+            selfConflict: true
+          }
+        ]
+        await h.controller.start()
+        const started = Date.now()
+        await h.controller.setMerging(true)
+        const elapsed = Date.now() - started
+        expect(locked.accepted()).toBe(0)
+        expect(h.launcher.calls).toBe(1)
+        if (theirs && !ownHelper) {
+          // No wait for a helper that is not the last session's, and the switch goes off, as
+          // for any other tool.
+          expect(elapsed).toBeLessThan(2000)
+          expect(h.controller.state()).toMatchObject({
+            status: 'another_tool',
+            message: OTHER_USER_MESSAGE,
+            settings: { enabled: false }
+          })
+          expect(h.stored().enabled).toBe(false)
+          expect(h.logs).toContain(`the network helper at ${locked.path} belongs to another user`)
+        } else {
+          expect(elapsed).toBeGreaterThanOrEqual(2800)
+          expect(h.controller.state()).toMatchObject({
+            status: 'another_tool',
+            message: SELF_CONFLICT_MESSAGE,
+            settings: { enabled: true }
+          })
+        }
+      } finally {
+        await locked.close()
+      }
+    })
+  }
+
+  // pkexec's launch returns while its password prompt is still up, so on Linux the root
+  // helper's exit 4 on its lock comes after the launch was reported, while Lychee is connecting.
+  const LATE_LOCK_CASES = [
+    {
+      name: 'another user’s helper found once a prompted launch exits 4 is reported, and the switch goes off',
+      holder: 'other_user'
+    },
+    {
+      name: 'a prompted launch that exits 4 beside this user’s own socket is the last session helper',
+      holder: 'this_user'
+    },
+    {
+      name: 'a prompted launch that exits 4 reattaches to this user’s helper that answers by then',
+      holder: 'answering'
+    }
+  ] as const
+  for (const { name, holder } of LATE_LOCK_CASES) {
+    test(name, async ({ make, netd }) => {
+      test.skip(
+        process.platform === 'win32' || process.getuid?.() === 0,
+        'needs a Unix socket this user may not connect to'
+      )
+      const uid = process.getuid!()
+      const locked = await lockedSocket(`${netd.path}.locked`)
+      try {
+        const h = make({ uid: holder === 'other_user' ? uid + 1 : uid })
+        h.launcher.existing = async () => [
+          ...(holder === 'answering' ? [{ path: netd.path }] : []),
+          { path: locked.path }
+        ]
+        const prompt = manualProcess(null, 'error: lychee-netd is already running\n')
+        h.launcher.launch = async () => {
+          h.launcher.calls++
+          // The password is typed after the launch returned. By then the last session's helper,
+          // which held the lock before it listened, may answer.
+          setTimeout(async () => {
+            if (holder === 'answering') await netd.start({ helperVersion: VERSION })
+            prompt.end(4)
+          }, 200)
+          return { kind: 'launched', path: locked.path, process: prompt.process }
+        }
+        await h.controller.start()
+        await h.controller.setMerging(true)
+        expect(locked.accepted()).toBe(0)
+        expect(h.launcher.calls).toBe(1)
+        if (holder === 'other_user') {
+          expect(h.controller.state()).toMatchObject({
+            status: 'another_tool',
+            message: OTHER_USER_MESSAGE,
+            settings: { enabled: false }
+          })
+          expect(h.stored().enabled).toBe(false)
+          expect(h.logs).toContain(`the network helper at ${locked.path} belongs to another user`)
+        } else if (holder === 'this_user') {
+          expect(h.controller.state()).toMatchObject({
+            status: 'another_tool',
+            message: SELF_CONFLICT_MESSAGE,
+            settings: { enabled: true }
+          })
+        } else {
+          const reattached = `reattached to the running network helper at ${netd.path} `
+          expect(h.logs.some((line) => line.startsWith(reattached))).toBe(true)
+          expect(h.controller.state()).toMatchObject({
+            status: 'on',
+            helperState: 'on',
+            settings: { enabled: true }
+          })
+        }
+      } finally {
+        await locked.close()
+      }
+    })
+  }
 })
 
 test.describe('setup', () => {
@@ -2373,6 +2693,28 @@ test('an active Tailscale exit node refuses to merge and does not start the help
   expect(h.launcher.calls).toBe(0)
   expect(h.status()).toBe('exit_node')
   expect(h.stored().enabled).toBe(false)
+})
+
+test('switching on again once the exit node is off combines and says so', async ({ make }) => {
+  let status: string | null = exitNodeStatus()
+  const h = make({ readTailscaleStatus: async () => status })
+  await h.controller.start()
+  await h.controller.setMerging(true)
+  expect(h.status()).toBe('exit_node')
+  expect(h.stored().enabled).toBe(false)
+
+  // The user turns the exit node off in Tailscale, then the switch back on, as the hint says.
+  status = null
+  await h.controller.setMerging(true)
+  expect(h.launcher.calls).toBe(1)
+  expect(h.launcher.fake.view.state).toBe('on')
+  expect(h.controller.state()).toMatchObject({
+    status: 'on',
+    message: null,
+    helperState: 'on',
+    settings: { enabled: true }
+  })
+  expect(h.pushes.at(-1)?.status).toBe('on')
 })
 
 test('a metered or capped network is left out of merging only when that option is on', async ({

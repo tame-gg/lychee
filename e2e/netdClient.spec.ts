@@ -1,4 +1,5 @@
 import { connect, createServer, type Socket } from 'node:net'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { ConnectionClosedError, NetdClient, NetdError } from '../src/main/network/merge/netdClient'
 import type { LogEntry, StateInfo, StatsData } from '../src/main/network/merge/protocol'
 import { uniqueControlPath } from './netd/controlPath'
@@ -69,6 +70,31 @@ async function session(
   })
   await client.handshake()
   return { fake, client }
+}
+
+// The answer to the first request, hello, for a server the test writes by hand.
+const RAW_HELLO =
+  '{"id":1,"ok":true,"result":{"protocol":1,"helper_version":"0.2.0","os":"linux","arch":"amd64","pid":1,"instance":"00000000000000000000000000000000","session":1,"auth":{"model":"unix_peer_uid","privilege":"root","authorized_uid":1},"capabilities":[],"limits":{},"capture":{"available":true,"error":null}}}'
+
+async function rawServer(
+  serve: (socket: Socket) => void
+): Promise<{ path: string; close: () => void }> {
+  const control = uniqueControlPath()
+  const server = createServer((socket) => {
+    socket.on('error', () => {})
+    serve(socket)
+  })
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(control.path, () => resolve())
+  })
+  return {
+    path: control.path,
+    close: () => {
+      server.close()
+      control.cleanup()
+    }
+  }
 }
 
 type Expected = { exact: string } | { fragments: string[] }
@@ -299,6 +325,100 @@ test.describe('requests', () => {
     hold.release()
   })
 
+  test('a command queued behind a long one is timed from when the helper gets to it', async ({
+    netd
+  }) => {
+    const { fake, client } = await session(
+      netd,
+      {},
+      { commandTimeoutMs: 150, longCommandTimeoutMs: 5000 }
+    )
+    const hold = fake.holdNext('off')
+    const seen = fake.nextRequest('off')
+    const off = client.request('off')
+    await seen
+    const status = client.request('status')
+    // The helper answers in order, so status waits for off, well past its own 150 ms.
+    await sleep(600)
+    expect(client.closed).toBe(false)
+    hold.release()
+    await expect(off).resolves.toEqual({ state: 'off' })
+    await expect(status).resolves.toMatchObject({ state: 'off' })
+    expect(client.closed).toBe(false)
+  })
+
+  test('a queued command gets its own budget once the helper is on it', async ({ netd }) => {
+    const { fake, client } = await session(
+      netd,
+      {},
+      { commandTimeoutMs: 150, longCommandTimeoutMs: 5000 }
+    )
+    const holdOff = fake.holdNext('off')
+    const holdStatus = fake.holdNext('status')
+    const seen = fake.nextRequest('off')
+    const off = client.request('off')
+    await seen
+    const status = client.request('status')
+    await sleep(400)
+    expect(client.closed).toBe(false)
+    const closing = nextEvent(client, 'close')
+    holdOff.release()
+    await expect(off).resolves.toEqual({ state: 'off' })
+    const answered = Date.now()
+    await expect(status).rejects.toMatchObject({
+      reason: 'timeout',
+      message: 'the network helper did not answer status within 150 ms'
+    })
+    expect(Date.now() - answered).toBeLessThan(1000)
+    expect((await closing).reason).toBe('timeout')
+    holdStatus.release()
+  })
+
+  test('a request held back while the helper starts by itself gets the time an on gets', async () => {
+    let requests = 0
+    const server = await rawServer((socket) => {
+      let inbound = ''
+      socket.on('data', (chunk: Buffer) => {
+        inbound += chunk.toString('utf8')
+        for (let newline = inbound.indexOf('\n'); newline !== -1;) {
+          const request = JSON.parse(inbound.slice(0, newline)) as { id: number; cmd: string }
+          inbound = inbound.slice(newline + 1)
+          newline = inbound.indexOf('\n')
+          if (request.cmd === 'hello') {
+            socket.write(RAW_HELLO + '\n')
+            continue
+          }
+          // Only the first request is answered. Autopause resumes merging on the helper's own
+          // loop as it arrives, and the answer waits until that is done.
+          if (++requests > 1) continue
+          socket.write('{"event":"state","seq":1,"data":{"state":"starting"}}\n')
+          setTimeout(() => {
+            socket.write('{"event":"state","seq":2,"data":{"state":"on"}}\n')
+            socket.write(`{"id":${request.id},"ok":true,"result":{}}\n`)
+          }, 600)
+        }
+      })
+    })
+    try {
+      const client = await NetdClient.connect({
+        path: server.path,
+        clientVersion: CLIENT_VERSION,
+        commandTimeoutMs: 150,
+        longCommandTimeoutMs: 5000
+      })
+      await client.handshake()
+      await expect(client.request('status')).resolves.toEqual({})
+      expect(client.closed).toBe(false)
+      // Merging is on again, and the next request has the short budget.
+      await expect(client.request('status')).rejects.toMatchObject({
+        reason: 'timeout',
+        message: 'the network helper did not answer status within 150 ms'
+      })
+    } finally {
+      server.close()
+    }
+  })
+
   test('the helper dropping the session rejects what was pending', async ({ netd }) => {
     const { fake, client } = await session(netd)
     const hold = fake.holdNext('status')
@@ -382,27 +502,6 @@ test.describe('quit', () => {
 })
 
 test.describe('framing', () => {
-  async function rawServer(
-    serve: (socket: Socket) => void
-  ): Promise<{ path: string; close: () => void }> {
-    const control = uniqueControlPath()
-    const server = createServer((socket) => {
-      socket.on('error', () => {})
-      serve(socket)
-    })
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject)
-      server.listen(control.path, () => resolve())
-    })
-    return {
-      path: control.path,
-      close: () => {
-        server.close()
-        control.cleanup()
-      }
-    }
-  }
-
   for (const [label, frame] of [
     ['a line over the frame limit', 'x'.repeat(70000)],
     ['a line that is not JSON', '{"id":1,'],
@@ -445,8 +544,7 @@ test.describe('framing', () => {
   })
 
   test('empty lines and unknown events are ignored, split frames are reassembled', async () => {
-    const hello =
-      '{"id":1,"ok":true,"result":{"protocol":1,"helper_version":"0.2.0","os":"linux","arch":"amd64","pid":1,"instance":"00000000000000000000000000000000","session":1,"auth":{"model":"unix_peer_uid","privilege":"root","authorized_uid":1},"capabilities":[],"limits":{},"capture":{"available":true,"error":null}}}'
+    const hello = RAW_HELLO
     const server = await rawServer((socket) => {
       socket.on('data', () => {
         socket.write('\n\n{"event":"future","seq":1,"data":{}}\n' + hello.slice(0, 40))

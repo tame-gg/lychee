@@ -3,7 +3,11 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { mergeTests, test as unit, type Page } from '@playwright/test'
 import { mergeTrayLabel } from '../src/main/network/merge/mergeLife'
-import { SELF_CONFLICT_MESSAGE, TAILSCALE_EXIT_NODE_MESSAGE } from '../src/shared/mergeMessages'
+import {
+  OTHER_USER_MESSAGE,
+  SELF_CONFLICT_MESSAGE,
+  TAILSCALE_EXIT_NODE_MESSAGE
+} from '../src/shared/mergeMessages'
 import { mergeStatusView } from '../src/shared/mergeStatusText'
 import type {
   HttpDownloadUpdate,
@@ -153,6 +157,20 @@ unit.describe('status text', () => {
     ).toBe(
       'Lychee’s network helper from the last session is still stopping. Switch Combine connections on in a few seconds to try again.'
     )
+    // The other tool is Lychee's helper for another account: nothing to quit or uninstall here,
+    // and the switch has gone off.
+    expect(
+      mergeStatusView({
+        status: 'another_tool',
+        message: OTHER_USER_MESSAGE,
+        settings: { ...settings, enabled: false }
+      })
+    ).toEqual({
+      label: 'In use by another user',
+      tone: 'attention',
+      hint: 'Lychee is already combining connections for another user on this computer, and only one account can at a time. Switch combining on again once they have stopped.',
+      detail: null
+    })
     // With no remedy of its own, the message is the hint.
     expect(
       mergeStatusView({ status: 'unavailable', message: 'could not connect: ECONNREFUSED' })
@@ -203,6 +221,7 @@ unit.describe('status text', () => {
     expect(mergeTrayLabel(state('another_tool', SELF_CONFLICT_MESSAGE))).toBe(
       'Last helper still stopping'
     )
+    expect(mergeTrayLabel(state('another_tool', OTHER_USER_MESSAGE))).toBe('In use by another user')
     expect(mergeTrayLabel(state('error', 'route 0.0.0.0/1: file exists'))).toBe(
       'Error: route 0.0.0.0/1: file exists'
     )
@@ -457,8 +476,11 @@ helperTest(
     const fake = await netd.start({ helperVersion: version, sampler })
     const page = lychee.page
     await openNetworkPage(page)
+    const repair = page.getByRole('button', { name: 'Repair network settings' })
+    await expect(repair).toBeEnabled()
     await page.getByRole('switch', { name: 'Combine connections' }).click()
     await expect(statusWord(page)).toHaveText('Merging')
+    await expect(repair).toBeDisabled()
     netd.clock.advance(1000)
     const table = page.getByRole('table', { name: 'Connections' })
     const en0 = table.getByRole('row', { name: 'en0' })
@@ -489,6 +511,9 @@ helperTest(
     const alert = page.getByRole('alert')
     await expect(alert).toContainText('Use Restart helper to start it again.')
     await expect(page.getByRole('switch', { name: 'Combine connections' })).toBeChecked()
+    // With the switch on, Restart helper is the way back: a helper started to repair would stay
+    // off while the switch reads on.
+    await expect(repair).toBeDisabled()
     await idle()
 
     const again = await netd.start({ helperVersion: version, sampler })
@@ -531,6 +556,34 @@ helperTest(
 
     await alert.getByRole('button', { name: 'Restart helper' }).click()
     await expect(statusWord(page)).toHaveText('Merging')
+  }
+)
+
+helperTest(
+  'another user’s helper is reported with the switch off and no Restart helper',
+  async ({ lychee, netd }) => {
+    await netd.start({ helperVersion: version })
+    const page = lychee.page
+    await openNetworkPage(page)
+    await expect(statusWord(page)).toHaveText('Off')
+    // The state the controller is left in when another account's helper holds the lock.
+    const current = (await lychee.api.mergeState()) as MergeState
+    const theirs: MergeState = {
+      ...current,
+      status: 'another_tool',
+      message: OTHER_USER_MESSAGE,
+      settings: { ...current.settings, enabled: false }
+    }
+    await lychee.evaluateMain(({ BrowserWindow }, state) => {
+      BrowserWindow.getAllWindows()[0]?.webContents.send('merge:state-changed', state)
+    }, theirs)
+    await expect(statusWord(page)).toHaveText('In use by another user')
+    const alert = page.getByRole('alert')
+    await expect(alert).toHaveText(
+      'Lychee is already combining connections for another user on this computer, and only one account can at a time. Switch combining on again once they have stopped.'
+    )
+    await expect(page.getByRole('button', { name: 'Restart helper' })).toHaveCount(0)
+    await expect(page.getByRole('switch', { name: 'Combine connections' })).not.toBeChecked()
   }
 )
 
@@ -657,6 +710,10 @@ for (const { outcome, word, role, hint, detail, on, timeout } of OUTCOMES) {
       if (detail) await expect(box).toContainText(detail)
       if (on) await expect(toggle).toBeChecked()
       else await expect(toggle).not.toBeChecked()
+      // Repair is only for combining switched off.
+      if (on) {
+        await expect(page.getByRole('button', { name: 'Repair network settings' })).toBeDisabled()
+      }
       // Restart is offered for a helper that stopped or cannot be reached, with the switch on.
       await expect(box.getByRole('button', { name: 'Restart helper' })).toHaveCount(
         outcome === 'stopped' || outcome === 'unavailable' ? 1 : 0

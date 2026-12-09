@@ -149,6 +149,10 @@ export function NetworkScreen(): React.JSX.Element {
     (merging.status === 'stopped' ||
       merging.status === 'unavailable' ||
       lastHelperStopping(merging))
+  // A helper started for a repair stays off, so Repair is for combining switched off, as the About
+  // text says, and for a helper that is off. With the switch on, Restart helper starts one again.
+  const repairable =
+    !merging.settings.enabled && (merging.helper === null || merging.helperState === 'off')
   // Each asks for an administrator password, and a removal must not race a setup.
   const helperBusy = setup.busy || removal.busy
   const setupLabel = !separateSetup
@@ -512,7 +516,7 @@ export function NetworkScreen(): React.JSX.Element {
             type="button"
             size="sm"
             variant="secondary"
-            disabled={(merging.helper !== null && merging.helperState !== 'off') || repair.busy}
+            disabled={!repairable || repair.busy}
             onClick={runRepair}
           >
             {repair.busy ? 'Repairing…' : 'Repair network settings'}
