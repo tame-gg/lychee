@@ -351,10 +351,30 @@ test.describe('pkexec', () => {
         kind: 'launched',
         path: join(root, 'run', 'lychee', 'netd.sock')
       })
+      // Nothing asks for a password, so Lychee waits no longer than for any helper.
+      expect(result).not.toHaveProperty('prompting')
       if (result.kind !== 'launched') throw new Error('unreachable')
       result.process.kill()
       await result.process.exited
       expect(existsSync(join(root, 'fixed-argv'))).toBe(false)
+    })
+
+    test('a pkexec still showing its prompt when the launch returns is a prompting launch', async () => {
+      const asking = join(root, 'fixed', 'pkexec-asking')
+      writeFileSync(
+        asking,
+        `#!/bin/bash\necho "$@" > '${join(root, 'fixed-argv')}'\nexec /bin/sleep 30\n`,
+        { mode: 0o755 }
+      )
+      const result = await launcher(() => asking).launch()
+      expect(result).toMatchObject({ kind: 'launched', path: LINUX_ROOT_CONTROL, prompting: true })
+      if (result.kind !== 'launched') throw new Error('unreachable')
+      expect(readFileSync(join(root, 'fixed-argv'), 'utf8')).toBe(
+        `${helper} serve --control /run/lychee-netd/netd.sock\n`
+      )
+      // Stopping the launch ends pkexec, and with it the prompt.
+      result.process.kill()
+      expect(await result.process.exited).toEqual({ code: null, signal: 'SIGTERM' })
     })
 
     test('a helper that refuses slowly still falls back to pkexec, despite a stale socket', async () => {

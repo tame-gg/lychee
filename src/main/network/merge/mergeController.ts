@@ -52,6 +52,9 @@ export interface MergeSettingsStore {
 export interface MergeTiming {
   connectRetryMs: number
   connectTimeoutMs: number
+  // How long a launch whose administrator prompt may still be up is waited for before its helper
+  // has made its control path (connectWithin).
+  promptTimeoutMs: number
   reconnectEveryMs: number
   graceMs: number | null
   pushEveryMs: number
@@ -63,6 +66,10 @@ export interface MergeTiming {
 export const DEFAULT_MERGE_TIMING: MergeTiming = {
   connectRetryMs: 250,
   connectTimeoutMs: 30000,
+  // Five minutes is time to look up a password or fetch an administrator. A prompt still open
+  // after that has most likely been forgotten, and it is taken down rather than left to start a
+  // helper long after anyone waited for it.
+  promptTimeoutMs: 300000,
   reconnectEveryMs: 500,
   graceMs: null,
   pushEveryMs: 1000,
@@ -91,6 +98,9 @@ export const STOPPED_MESSAGE = 'Helper stopped unexpectedly'
 export const RECONNECTING_MESSAGE = 'Reconnecting to the network helper'
 export const BUSY_MESSAGE = 'Another Lychee is already using the network helper'
 export const REPAIR_SWITCHED_ON_MESSAGE = 'Switch Combine connections off first'
+// Reported as needs_permission when nobody answered a launch's administrator prompt in time, as
+// PERMISSION_MESSAGE is when the prompt was declined.
+export const PROMPT_TIMEOUT_MESSAGE = 'the administrator prompt was not answered in time'
 
 function sameMergeSnapshot(before: MergeState, after: MergeState): boolean {
   const view = (state: MergeState): MergeState => ({ ...state, stateSince: null })
@@ -798,12 +808,14 @@ export class MergeController {
     if (this.abandoned(intent)) return this.stopStarting()
     this.setStatus('starting', null)
     let ready: Attached | NetdClient | null = null
+    let prompting = false
     if (!this.helper || this.helper.exit) {
       const found = await this.findHelper(find)
       if (!found) return null
-      if (found !== true) ready = found
+      if ('client' in found) ready = found
+      else prompting = found.prompting === true
     }
-    ready ??= await this.connectWithin(this.timing.connectTimeoutMs)
+    ready ??= await this.connectWithin(intent, prompting)
     if (!ready) return null
     const established =
       ready instanceof NetdClient
@@ -817,9 +829,9 @@ export class MergeController {
   }
 
   // Points this.helper at a running helper: one an earlier Lychee session left behind (spec
-  // 10.3), or a new one. Returns the connection when it reattached, true when it launched a helper
-  // to connect to, and null, with the status set, when neither worked.
-  private async findHelper(intent: Intent): Promise<Attached | true | null> {
+  // 10.3), or a new one. Returns the connection when it reattached, the launch when it launched a
+  // helper to connect to, and null, with the status set, when neither worked.
+  private async findHelper(intent: Intent): Promise<Attached | LaunchedHelper | null> {
     const found = await this.adopt()
     if (found.kind === 'adopted') return found
     if (this.abandoned(intent)) return this.stopStarting()
@@ -999,7 +1011,7 @@ export class MergeController {
   private async waitForLastHelper(
     failure: FailedLaunch,
     intent: Intent
-  ): Promise<Attached | true | null> {
+  ): Promise<Attached | LaunchedHelper | null> {
     if (!this.options.launcher.existing) return this.fail(failure)
     this.log(`${failure.message}; waiting for it`)
     const deadline = Date.now() + this.graceMs() + SELF_CONFLICT_EXTRA_MS
@@ -1070,7 +1082,7 @@ export class MergeController {
     }
   }
 
-  private follow(result: LaunchedHelper): true | null {
+  private follow(result: LaunchedHelper): LaunchedHelper | null {
     if (this.shuttingDown) {
       result.process.kill()
       return null
@@ -1081,7 +1093,7 @@ export class MergeController {
     this.verify = result.verify ?? null
     this.lastInstance = null
     this.watchHelper(result.process)
-    return true
+    return result
   }
 
   private fail(failure: FailedLaunch): null {
@@ -1147,8 +1159,17 @@ export class MergeController {
 
   // Connects to the helper this.helper points at. Returns the connection of another helper, with
   // its hello done, when the launched one exited on its lock and that one could be reattached to.
-  private async connectWithin(totalMs: number): Promise<NetdClient | Attached | null> {
-    const deadline = Date.now() + totalMs
+  // A prompting launch (pkexec, UAC) has returned while its prompt may still be up, and its helper
+  // makes the control path only once someone answers. So while the launched process runs and
+  // nothing of its helper is at the path, the connect timeout keeps starting over, for up to
+  // promptTimeoutMs; the status stays 'starting'. The wait stops, and the launched process with it,
+  // as soon as the switch goes off.
+  private async connectWithin(
+    intent: Intent,
+    prompting: boolean
+  ): Promise<NetdClient | Attached | null> {
+    const promptEnds = Date.now() + this.timing.promptTimeoutMs
+    let deadline = Date.now() + this.timing.connectTimeoutMs
     for (;;) {
       const helper = this.helper
       if (!helper || this.shuttingDown) return null
@@ -1161,7 +1182,17 @@ export class MergeController {
           this.setStatus('needs_admin', ADMIN_ACCOUNT_MESSAGE)
           return null
         }
-        if (Date.now() >= deadline) {
+        if (prompting && (await this.notListeningYet(error))) {
+          if (this.abandoned(intent)) {
+            this.log('the start was called off while its administrator prompt was up')
+            return this.endPrompt(helper, null)
+          }
+          if (Date.now() >= promptEnds) {
+            this.log(`${PROMPT_TIMEOUT_MESSAGE}; stopping the launch`)
+            return this.endPrompt(helper, failed('needs_permission', PROMPT_TIMEOUT_MESSAGE))
+          }
+          deadline = Date.now() + this.timing.connectTimeoutMs
+        } else if (Date.now() >= deadline) {
           this.setStatus(
             'unavailable',
             `could not connect to the network helper: ${describe(error)}`
@@ -1171,6 +1202,27 @@ export class MergeController {
         await sleep(this.timing.connectRetryMs)
       }
     }
+  }
+
+  // A connect that failed before the launched helper made its control path: nothing is there
+  // (ENOENT, also for a pipe), only a socket nobody accepts on, which a crashed helper left and
+  // the new one replaces, or another account's helper's socket, which a helper started for this
+  // user never takes over (it exits 4 instead).
+  private async notListeningYet(error: unknown): Promise<boolean> {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ECONNREFUSED') return true
+    if (code !== 'EACCES' && code !== 'EPERM') return false
+    return this.controlPath !== null && (await this.ownedByAnotherUser(this.controlPath))
+  }
+
+  // Stops a launch whose prompt is still up. Ending pkexec takes its polkit prompt down, since
+  // polkit cancels the request of a caller that has gone. A UAC prompt may stay up, and a helper
+  // started from it later exits when its startup timeout runs out (spec 10.2).
+  private endPrompt(helper: HelperProcess, failure: FailedLaunch | null): null {
+    helper.kill()
+    // The process ends a moment later. A start asked for before then launches anew.
+    if (this.helper === helper) this.helper = null
+    return failure ? this.fail(failure) : this.stopStarting()
   }
 
   // A launched helper that exited before Lychee reached it. Its exit 4 on the lock can come after
