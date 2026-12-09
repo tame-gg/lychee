@@ -696,6 +696,40 @@ test.describe('options', () => {
     await h.controller.setMerging(false)
     await expect(h.controller.repair()).resolves.toBeUndefined()
   })
+
+  test('turning Pause by itself off while paused combines again', async ({ make }) => {
+    const h = make()
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    const fake = h.launcher.fake
+    expect(fake.view.autopause).toBe('armed')
+    expect(fake.autoPause()).toBe(true)
+    await expect.poll(() => h.status()).toBe('paused_auto')
+    const seen = requests(h)
+    const from = h.pushes.length
+
+    await h.controller.setOptions({ autoPause: false })
+    expect(seen).toEqual(['set_autopause', 'on'])
+    expect(fake.view).toMatchObject({ state: 'on', autopause: 'disabled' })
+    expect(h.controller.state()).toMatchObject({
+      status: 'on',
+      helperState: 'on',
+      settings: { enabled: true, autoPause: false }
+    })
+    // Starting, never off, between the pause and merging again.
+    const statuses = h.pushes.slice(from).map((push) => push.status)
+    expect(statuses.filter((status, index) => status !== statuses[index - 1])).toEqual([
+      'paused_auto',
+      'starting',
+      'on'
+    ])
+
+    // Only a helper that paused itself is turned on.
+    await h.controller.setOptions({ autoPause: true })
+    await h.controller.setOptions({ autoPause: false })
+    expect(seen).toEqual(['set_autopause', 'on', 'set_autopause', 'set_autopause'])
+    expect(fake.view.state).toBe('on')
+  })
 })
 
 test.describe('reconnect', () => {
@@ -922,6 +956,37 @@ test.describe('reconnect', () => {
       'set_autopause',
       'set_weight'
     ])
+  })
+
+  test('Pause by itself turned off while reconnecting to a paused helper combines once it is back', async ({
+    make,
+    netd
+  }) => {
+    const h = make({ timing: { graceMs: 5000 } })
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    const fake = h.launcher.fake
+    const instance = h.controller.state().helper?.instance
+    expect(fake.autoPause()).toBe(true)
+    await expect.poll(() => h.status()).toBe('paused_auto')
+    fake.setRejectPeers(true)
+    fake.disconnect()
+    await expect.poll(() => h.status()).toBe('reconnecting')
+    await h.controller.setOptions({ autoPause: false })
+    const seen = requests(h)
+    fake.setRejectPeers(false)
+    await expect
+      .poll(() => h.logs.filter((line) => line.startsWith('session ready')).length)
+      .toBe(2)
+    expect(fake.view).toMatchObject({ session: 2, state: 'paused_auto' })
+    // The same instance: the next stats show what differs, and the helper paused itself.
+    netd.clock.advance(1000)
+    await expect.poll(() => fake.view.state).toBe('on')
+    expect(seen).toEqual(['hello', 'subscribe', 'status', 'set_autopause', 'on'])
+    await expect.poll(() => h.status()).toBe('on')
+    expect(fake.view.autopause).toBe('disabled')
+    expect(h.controller.state().helper?.instance).toBe(instance)
+    expect(h.launcher.calls).toBe(1)
   })
 
   test('switching off while reconnecting turns the same helper off once it is back', async ({

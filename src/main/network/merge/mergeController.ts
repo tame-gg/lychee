@@ -355,7 +355,10 @@ export class MergeController {
     if (!client) return
     if (ipv6 !== undefined) await this.send(client, 'set_ipv6', { mode: next.ipv6 })
     if (patch.autoPause !== undefined) {
-      await this.send(client, 'set_autopause', { enabled: next.autoPause })
+      const enabled = next.autoPause
+      await this.setAutopause(client, enabled, () =>
+        this.send(client, 'set_autopause', { enabled })
+      )
     }
   }
 
@@ -696,6 +699,30 @@ export class MergeController {
       await client.request('on')
     } catch (error) {
       if (this.commandFailed(error, 'on')) await this.switchOff(`on failed: ${describe(error)}`)
+    }
+  }
+
+  // Sends set_autopause through `send`. Turning autopause off while the helper has paused itself
+  // leaves merging off (spec 7.8), and only `on` starts it again. With the switch on, combining
+  // is what the user asked for, so `on` follows, and the status reads starting, not off, until
+  // it is answered. The state is read before the request, whose own state event reads off.
+  private async setAutopause(
+    client: NetdClient,
+    enabled: boolean,
+    send: () => Promise<void>
+  ): Promise<void> {
+    const resume = !enabled && this.settings.enabled && this.helperState?.state === 'paused_auto'
+    if (!resume) return send()
+    this.pendingOn++
+    try {
+      await send()
+      if (this.settings.enabled && this.session() === client && !this.shuttingDown) {
+        this.log('autopause turned off while paused: turning merging on')
+        await this.turnOn(client)
+      }
+    } finally {
+      this.pendingOn--
+      this.refreshStatus()
     }
   }
 
@@ -1299,11 +1326,9 @@ export class MergeController {
       this.reapplyOnce(client, 'set_ipv6', { mode: this.settings.ipv6 }, 'set_ipv6')
     }
     if (data.autopause && data.autopause.enabled !== this.settings.autoPause) {
-      this.reapplyOnce(
-        client,
-        'set_autopause',
-        { enabled: this.settings.autoPause },
-        'set_autopause'
+      const enabled = this.settings.autoPause
+      this.once('set_autopause', () =>
+        this.setAutopause(client, enabled, () => this.apply(client, 'set_autopause', { enabled }))
       )
     }
     for (const adapter of data.adapters) {
@@ -1324,12 +1349,17 @@ export class MergeController {
   private reapplyOnce(
     client: NetdClient,
     cmd: Cmd,
-    args: { adapter: string; weight?: number } | { mode: string } | { enabled: boolean },
+    args: { adapter: string; weight?: number } | { mode: string },
     key = `${cmd}:${'adapter' in args ? args.adapter : ''}`
   ): void {
+    this.once(key, () => this.apply(client, cmd, args))
+  }
+
+  // Runs `work` unless the work for the same key has not finished yet.
+  private once(key: string, work: () => Promise<void>): void {
     if (this.reapplying.has(key)) return
     this.reapplying.add(key)
-    void this.apply(client, cmd, args)
+    void work()
       .catch(() => undefined)
       .finally(() => this.reapplying.delete(key))
   }
