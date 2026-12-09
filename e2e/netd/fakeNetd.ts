@@ -326,7 +326,7 @@ export class FakeNetd extends EventEmitter {
     this.clock = options.clock ?? new FakeClock()
     this.pid = options.pid ?? 5120
     this.instance = options.instance ?? '3f9c2a7e5b1d4c6a8e0f1a2b3c4d5e6f'
-    this.helperVersion = options.helperVersion ?? '0.2.0'
+    this.helperVersion = options.helperVersion ?? 'netd-5a1c7e3f9b20'
     this.os = options.os ?? 'darwin'
     this.arch = options.arch ?? 'arm64'
     this.auth = options.auth ?? { model: 'unix_peer_uid', privilege: 'root', authorized_uid: 501 }

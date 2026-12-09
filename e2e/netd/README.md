@@ -136,8 +136,9 @@ re-application, reconnects within the grace period, crashes and shutdown.
 
 `e2e/merge.spec.ts` runs the built app with `LYCHEE_E2E_NETD=<control path>`: the app then connects
 to the fake listening there instead of launching a helper (the knob is ignored by a packaged build,
-like every other `testKnobs` entry). The fake must report the app's own `package.json` version as
-`helperVersion`, or the app refuses it as out of date.
+like every other `testKnobs` entry). The fake must report, as `helperVersion`, the helper version
+the app was built with, which `scripts/netd-version.mjs` computes from the tree's helper source
+(`HELPER_VERSION` in `e2e/netd/helperVersion.ts`), or the app refuses it as out of date.
 
 The app launched by `e2e/fixtures.ts` also gets `LYCHEE_E2E_TAILSCALE_STATUS=none`, so the suite
 never reads the Tailscale of the machine it runs on: Lychee refuses to combine while a Tailscale exit
@@ -175,13 +176,13 @@ helper it did not start. It builds the helper for this machine with
 `node scripts/build-netd.mjs --target <os>-<arch>`, so Go must be on `PATH`, and it downloads from
 the internet.
 
-| Variable                        | Effect                                                                                                   |
-| ------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `LYCHEE_E2E_REAL_NETD=1`        | runs the spec; without it every test is skipped                                                          |
-| `LYCHEE_E2E_SKIP_BUILD=1`       | reuses `build/netd/<os>-<arch>/lychee-netd` if it reports Lychee's version, and skips the Electron build |
-| `LYCHEE_E2E_REAL_NETD_UPLINKS`  | the number of usable uplinks a run must find (default 1); `2` fails a machine with only one              |
-| `LYCHEE_E2E_APPIMAGE=<path>`    | adds the AppImage test on Linux, against that built AppImage                                             |
-| `LYCHEE_E2E_DOWNLOAD_URL=<url>` | the large file the traffic checks download (default: 20 MB from speed.cloudflare.com)                    |
+| Variable                        | Effect                                                                                                                           |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `LYCHEE_E2E_REAL_NETD=1`        | runs the spec; without it every test is skipped                                                                                  |
+| `LYCHEE_E2E_SKIP_BUILD=1`       | reuses `build/netd/<os>-<arch>/lychee-netd` if it reports the version of this tree's helper source, and skips the Electron build |
+| `LYCHEE_E2E_REAL_NETD_UPLINKS`  | the number of usable uplinks a run must find (default 1); `2` fails a machine with only one                                      |
+| `LYCHEE_E2E_APPIMAGE=<path>`    | adds the AppImage test on Linux, against that built AppImage                                                                     |
+| `LYCHEE_E2E_DOWNLOAD_URL=<url>` | the large file the traffic checks download (default: 20 MB from speed.cloudflare.com)                                            |
 
 ```bash
 LYCHEE_E2E_REAL_NETD=1 npx playwright test e2e/netdReal.spec.ts
