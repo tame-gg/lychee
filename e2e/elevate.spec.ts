@@ -104,6 +104,30 @@ test.describe('helperLocation', () => {
     expect(helperLocation(env)).toEqual({ binary: packaged, bundled: packaged })
   })
 
+  test('a Linux helper of another version names the copy it checked', async () => {
+    const binary = join(root, 'build', 'netd', 'linux-arm64', 'lychee-netd')
+    mkdirSync(join(root, 'build', 'netd', 'linux-arm64'), { recursive: true })
+    writeFileSync(binary, '', { mode: 0o755 })
+    const asked: string[] = []
+    const launcher = new NativeLauncher(environment({ arch: 'arm64', appRoot: root }), () => {}, {
+      reportedVersion: async (path) => {
+        asked.push(path)
+        return 'netd-a1b2c3d4e5f6'
+      },
+      pkexec: () => {
+        throw new Error('nothing starts a helper of another version')
+      }
+    })
+    // A development build carries build/netd's copy, which nothing installed.
+    expect(await launcher.launch()).toEqual({
+      kind: 'failed',
+      status: 'out_of_date',
+      message:
+        'the bundled network helper is version netd-a1b2c3d4e5f6; this Lychee needs netd-0123456789ab'
+    })
+    expect(asked).toEqual([binary])
+  })
+
   test('a Linux helper this user may not execute is passed over', () => {
     test.skip(
       process.platform === 'win32',
@@ -868,6 +892,22 @@ test.describe('the macOS launcher', () => {
       status: 'unavailable',
       message: expect.stringContaining('/etc/sudoers.d')
     })
+    // A bundled helper that cannot be run here is installed as before; the launch checks the copy.
+    const unknown = mac({ version: null })
+    expect(await unknown.launcher.install?.()).toEqual({ kind: 'installed' })
+    expect(unknown.calls.versions).toEqual([bundled])
+  })
+
+  // A development build's build/netd copy can be older than the source Lychee was built from.
+  test('a bundled helper of another version is refused before the prompt', async () => {
+    const { launcher, calls } = mac({ version: 'netd-a1b2c3d4e5f6' })
+    expect(await launcher.install?.()).toEqual({
+      kind: 'failed',
+      status: 'unavailable',
+      message:
+        'the bundled network helper is version netd-a1b2c3d4e5f6; this Lychee needs netd-0123456789ab'
+    })
+    expect(calls).toEqual({ admin: [], sudo: [], versions: [bundled] })
   })
 
   test('uninstall runs the remove script behind one prompt', async () => {
