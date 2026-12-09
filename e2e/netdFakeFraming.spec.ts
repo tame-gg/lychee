@@ -662,10 +662,11 @@ test.describe('handshake and sessions (12.3)', () => {
     expect(await client.readJson()).toMatchObject({
       event: 'state',
       seq: 4,
-      // Turning off keeps the macOS utun; the shutdown after the response removes it (7.14).
+      // Turning off keeps the macOS utun; the shutdown after the response removes it (7.14). Quit
+      // does not tell the autopauser the user turned merging off, so it reads idle, not manual_off.
       data: {
         state: 'off',
-        autopause: { status: 'manual_off' },
+        autopause: { status: 'idle' },
         tun: { name: 'utun5', open: true }
       }
     })

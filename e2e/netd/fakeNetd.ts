@@ -1323,18 +1323,21 @@ export class FakeNetd extends EventEmitter {
     const err = this.validate(req, {})
     if (err) return this.respond(conn, req, err)
     this.afterScript('quit', () => {
-      // Appendix B: the `off` state event precedes the quit response, then EOF (10.4). Turning off
-      // keeps a macOS utun, as `off` does, so that event still reports it open; the shutdown below
-      // removes it after the last frame.
+      // Appendix B: the `off` state event precedes the quit response, then EOF (10.4). As in the
+      // real cmdQuit, only a helper that is merging turns off here, and it leaves the autopauser
+      // alone, so it reports autopause `idle` rather than `manual_off`; a helper that is off,
+      // paused by itself or in error changes nothing and sends no state event (7.14). An automatic
+      // resume still under way counts as merging: the real helper finishes it before it reads
+      // `quit`. Turning off keeps a macOS utun, as `off` does, so that event still reports it
+      // open; the shutdown below removes it after the last frame.
       this.quitting = true
-      this.routesOn = false
-      this.onInProgress = false
-      this.manualOff = true
-      this.waiting = false
-      this.held = false
-      this.lastError = null
-      if (!this.keepsDevice()) this.tun = { name: null, open: false }
-      this.refreshState()
+      if (this.routesOn || this.onInProgress) {
+        this.routesOn = false
+        this.onInProgress = false
+        this.lastError = null
+        if (!this.keepsDevice()) this.tun = { name: null, open: false }
+        this.refreshState()
+      }
       this.respond(conn, req, {})
       this.shutdown(0, 'quit')
     })

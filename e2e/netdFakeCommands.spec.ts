@@ -159,6 +159,36 @@ test.describe('commands and state machine (12.4)', () => {
     await client.expectEof()
   })
 
+  test('quit while paused by itself sends no state event before its response', async ({ netd }) => {
+    // Section 7.14: only a helper that is merging turns off first. One that paused itself has
+    // nothing to turn off, and quit leaves its autopause state alone until the shutdown.
+    const { fake, client } = await netd.session()
+    await client.request({ id: 2, cmd: 'on' })
+    await client.readLines(3)
+    expect(fake.autoPause()).toBe(true)
+    expect(await client.readJson()).toMatchObject({
+      event: 'state',
+      data: { state: 'paused_auto', autopause: { status: 'waiting' } }
+    })
+    await client.request({ id: 3, cmd: 'quit' })
+    expect(await client.readJson()).toEqual({ id: 3, ok: true, result: {} })
+    await client.expectEof()
+    expect((await fake.exited).code).toBe(0)
+  })
+
+  test('quit in error sends no state event before its response', async ({ netd }) => {
+    // The error stays until `off` or a successful `on` clears it; quit does neither (7.14).
+    const { fake, client } = await netd.session()
+    fake.setOnFailure('route 0.0.0.0/1: file exists')
+    await client.request({ id: 2, cmd: 'on' })
+    await client.readLines(2)
+    expect(errorOf(await client.readJson<Response>()).code).toBe('internal')
+    await client.request({ id: 3, cmd: 'quit' })
+    expect(await client.readJson()).toEqual({ id: 3, ok: true, result: {} })
+    await client.expectEof()
+    expect((await fake.exited).code).toBe(0)
+  })
+
   test('on emits starting then on before the response, with state_since and the tun', async ({
     netd
   }) => {

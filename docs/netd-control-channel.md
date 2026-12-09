@@ -1217,12 +1217,15 @@ Turns merging off, tears everything down and exits the process with code 0.
 
 The helper first turns merging off and sends the resulting `state` event (`state: "off"`; section 4.4
 rule 2, Appendix B), then sends the response, then runs the rest of the shutdown sequence of section
-10.4 and closes the connection. If merging was already off and nothing changes, no `state` event
-precedes the response. On Linux and Windows that event shows `tun` closed. A macOS helper
+10.4 and closes the connection. Only a helper that is merging turns off at this point: in `off`,
+`paused_auto` or `error` nothing changes, and no `state` event precedes the response. Unlike `off`,
+`quit` does not record that the user turned merging off, so with autopause enabled that event
+reports `idle`, not `manual_off`. On Linux and Windows it shows `tun` closed. A macOS helper
 (`keep_adapter_on_off`) removes only the capture routes at this point and keeps the utun, as `off`
 does, so the event still shows it open; the shutdown that follows removes it (section 10.4 step 2)
-and sends no further `state` event. The client SHOULD wait for the response, then for EOF, and MUST tolerate EOF without a
-response (the helper may have been killed meanwhile). After `quit` no new session is accepted.
+and sends no further `state` event. The client SHOULD wait for the response, then for EOF, and MUST
+tolerate EOF without a response (the helper may have been killed meanwhile). After `quit` no new
+session is accepted.
 
 ---
 
