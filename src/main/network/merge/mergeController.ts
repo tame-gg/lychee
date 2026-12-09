@@ -22,6 +22,7 @@ import {
   adoptedHelper,
   exitStatus,
   type ExistingHelper,
+  type ExitStatus,
   type FailedLaunch,
   type HelperProcess,
   type InstallResult,
@@ -783,20 +784,18 @@ export class MergeController {
     // Switched off while it waited: no 'starting' beside a switch that reads off.
     if (this.abandoned(intent)) return this.stopStarting()
     this.setStatus('starting', null)
-    let attached: Attached | null = null
+    let ready: Attached | NetdClient | null = null
     if (!this.helper || this.helper.exit) {
-      const ready = await this.findHelper(find)
-      if (!ready) return null
-      if (ready !== true) attached = ready
+      const found = await this.findHelper(find)
+      if (!found) return null
+      if (found !== true) ready = found
     }
-    let established: Established
-    if (attached) {
-      established = await this.establish(attached.client, attached.hello)
-    } else {
-      const client = await this.connectWithin(this.timing.connectTimeoutMs)
-      if (!client) return null
-      established = await this.establish(client)
-    }
+    ready ??= await this.connectWithin(this.timing.connectTimeoutMs)
+    if (!ready) return null
+    const established =
+      ready instanceof NetdClient
+        ? await this.establish(ready)
+        : await this.establish(ready.client, ready.hello)
     if (established.kind === 'retry') {
       this.setStatus('unavailable', `the network helper did not answer: ${established.message}`)
       return null
@@ -1133,15 +1132,14 @@ export class MergeController {
     return client
   }
 
-  private async connectWithin(totalMs: number): Promise<NetdClient | null> {
+  // Connects to the helper this.helper points at. Returns the connection of another helper, with
+  // its hello done, when the launched one exited on its lock and that one could be reattached to.
+  private async connectWithin(totalMs: number): Promise<NetdClient | Attached | null> {
     const deadline = Date.now() + totalMs
     for (;;) {
       const helper = this.helper
       if (!helper || this.shuttingDown) return null
-      if (helper.exit) {
-        this.helperFailed(helper)
-        return null
-      }
+      if (helper.exit) return this.helperFailed(helper)
       try {
         return await this.tryConnect()
       } catch (error) {
@@ -1162,11 +1160,23 @@ export class MergeController {
     }
   }
 
-  private helperFailed(helper: HelperProcess): void {
+  // A launched helper that exited before Lychee reached it. Its exit 4 on the lock can come after
+  // the launch returned, since pkexec and UAC return while their prompt is still up. The helper
+  // holding the lock is then looked for once, as waitForLastHelper does after a launch that exits
+  // 4 at once: this user's that answers now, one busy with another Lychee, or another account's.
+  // There is no wait and relaunch here, which would mean a second prompt.
+  private async helperFailed(helper: HelperProcess): Promise<Attached | null> {
     const exit = helper.exit ?? { code: null, signal: null }
-    const { status, message, selfConflict } = exitStatus(exit, helper.stderr, this.platform)
-    this.showIdle(status, message, selfConflict === true)
+    let failure: ExitStatus = exitStatus(exit, helper.stderr, this.platform)
+    if (failure.selfConflict && this.options.launcher.existing) {
+      const found = await this.adopt()
+      if (found.kind === 'adopted') return found
+      if (found.kind === 'refused') failure = found.failure
+      else if (found.seen === 'other_user') failure = failed('another_tool', OTHER_USER_MESSAGE)
+    }
+    this.showIdle(failure.status, failure.message, failure.selfConflict === true)
     if (this.helper === helper) this.helper = null
+    return null
   }
 
   // `ready` is the hello of a connection adopt() already checked.

@@ -64,7 +64,10 @@ function wrap(proc: FakeNetdProcess): HelperProcess {
 }
 
 // A launched process the test ends by hand, like a prompt that outlives the launch call.
-function manualProcess(pid: number | null): {
+function manualProcess(
+  pid: number | null,
+  stderr = ''
+): {
   process: HelperProcess
   end: (code: number) => void
 } {
@@ -78,7 +81,7 @@ function manualProcess(pid: number | null): {
         return ended
       },
       exited,
-      stderr: '',
+      stderr,
       kill: () => {}
     },
     end: (code) => {
@@ -1512,6 +1515,80 @@ test.describe('reattaching', () => {
           expect(h.controller.state()).toMatchObject({
             status: 'another_tool',
             message: SELF_CONFLICT_MESSAGE,
+            settings: { enabled: true }
+          })
+        }
+      } finally {
+        await locked.close()
+      }
+    })
+  }
+
+  // pkexec's launch returns while its password prompt is still up, so on Linux the root
+  // helper's exit 4 on its lock comes after the launch was reported, while Lychee is connecting.
+  const LATE_LOCK_CASES = [
+    {
+      name: 'another user’s helper found once a prompted launch exits 4 is reported, and the switch goes off',
+      holder: 'other_user'
+    },
+    {
+      name: 'a prompted launch that exits 4 beside this user’s own socket is the last session helper',
+      holder: 'this_user'
+    },
+    {
+      name: 'a prompted launch that exits 4 reattaches to this user’s helper that answers by then',
+      holder: 'answering'
+    }
+  ] as const
+  for (const { name, holder } of LATE_LOCK_CASES) {
+    test(name, async ({ make, netd }) => {
+      test.skip(
+        process.platform === 'win32' || process.getuid?.() === 0,
+        'needs a Unix socket this user may not connect to'
+      )
+      const uid = process.getuid!()
+      const locked = await lockedSocket(`${netd.path}.locked`)
+      try {
+        const h = make({ uid: holder === 'other_user' ? uid + 1 : uid })
+        h.launcher.existing = async () => [
+          ...(holder === 'answering' ? [{ path: netd.path }] : []),
+          { path: locked.path }
+        ]
+        const prompt = manualProcess(null, 'error: lychee-netd is already running\n')
+        h.launcher.launch = async () => {
+          h.launcher.calls++
+          // The password is typed after the launch returned. By then the last session's helper,
+          // which held the lock before it listened, may answer.
+          setTimeout(async () => {
+            if (holder === 'answering') await netd.start({ helperVersion: VERSION })
+            prompt.end(4)
+          }, 200)
+          return { kind: 'launched', path: locked.path, process: prompt.process }
+        }
+        await h.controller.start()
+        await h.controller.setMerging(true)
+        expect(locked.accepted()).toBe(0)
+        expect(h.launcher.calls).toBe(1)
+        if (holder === 'other_user') {
+          expect(h.controller.state()).toMatchObject({
+            status: 'another_tool',
+            message: OTHER_USER_MESSAGE,
+            settings: { enabled: false }
+          })
+          expect(h.stored().enabled).toBe(false)
+          expect(h.logs).toContain(`the network helper at ${locked.path} belongs to another user`)
+        } else if (holder === 'this_user') {
+          expect(h.controller.state()).toMatchObject({
+            status: 'another_tool',
+            message: SELF_CONFLICT_MESSAGE,
+            settings: { enabled: true }
+          })
+        } else {
+          const reattached = `reattached to the running network helper at ${netd.path} `
+          expect(h.logs.some((line) => line.startsWith(reattached))).toBe(true)
+          expect(h.controller.state()).toMatchObject({
+            status: 'on',
+            helperState: 'on',
             settings: { enabled: true }
           })
         }
