@@ -15,6 +15,7 @@ import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { netdVersion, netdVersionAt } from './netd-version.mjs'
 
 const require = createRequire(import.meta.url)
 const { LycheeDownloads: downloads } = require('../release/downloads.js')
@@ -30,29 +31,22 @@ if (!tag || !/^v\d/.test(tag)) {
 }
 
 const KIND = { new: 'New', faster: 'Faster', improved: 'Improved', fixed: 'Fixed' }
-// The network helper, lychee-netd, carries Lychee's version (scripts/build-netd.mjs), and Lychee
-// runs no helper of another version. So every release after the first one that ships the helper
-// replaces it, and on a Mac that takes one administrator password; the notes of each of those
-// releases end with this line. The first release explains the prompts in its own entry.
+// Lychee runs only the network helper, lychee-netd, that it was built with, and the helper's
+// version is a hash of its source (scripts/netd-version.mjs). An update that changes the helper
+// replaces it, and on a Mac that takes one administrator password; the notes of such a release end
+// with this line. The first release that ships the helper explains the prompts in its own entry,
+// and releases before it shipped none, although their trees hold its source.
 const FIRST_HELPER_RELEASE = 'v0.1.3'
 const NETD_RELEASE_NOTE =
   'On Mac, combining connections asks once for an administrator password after this update, to set up or update the network helper. The Linux AppImage asks each time Lychee starts the helper; deb and rpm installs need nothing extra once you are in the `lychee` group, which installing them with `sudo` does from your next login.'
+const root = fileURLToPath(new URL('..', import.meta.url))
 const entry = changelog.find((candidate) => candidate.version === tag)
 if (!entry) {
   console.error(`No ${tag} entry in release/changelog.js — add one, then tag again.`)
   process.exit(1)
 }
-// The changelog lists releases newest first. Without a FIRST_HELPER_RELEASE entry (a test's
-// changelog) no release counts as later.
-const afterFirstHelper =
-  changelog.indexOf(entry) <
-  changelog.findIndex((candidate) => candidate.version === FIRST_HELPER_RELEASE)
-const whatsNew =
-  "## What's new\n\n" +
-  entry.items.map((item) => `- **${KIND[item.kind]}: ${item.title}.** ${item.text}`).join('\n') +
-  (afterFirstHelper ? `\n\n${NETD_RELEASE_NOTE}` : '')
 if (arg === '--changelog') {
-  console.log(whatsNew)
+  console.log(whatsNew())
   process.exit(0)
 }
 
@@ -108,6 +102,44 @@ if (arg === '--files') {
     [...files.map((file) => file.path), ...updateFiles.map((name) => join(dist, name))].join('\n')
   )
 } else {
-  console.log(whatsNew + '\n\n' + downloads.markdown(files, SITE))
+  console.log(whatsNew() + '\n\n' + downloads.markdown(files, SITE))
   console.error(`${files.length} files: ${files.map((file) => file.name).join(', ')}`)
+}
+
+function whatsNew() {
+  return (
+    "## What's new\n\n" +
+    entry.items.map((item) => `- **${KIND[item.kind]}: ${item.title}.** ${item.text}`).join('\n') +
+    (replacesHelper() ? `\n\n${NETD_RELEASE_NOTE}` : '')
+  )
+}
+
+// Whether updating to this release can replace the helper a Mac has installed. The working tree is
+// this release (the workflow checks out its tag), and each earlier release is read from its tag. A
+// Mac comes to this release from the latest earlier release that is not a pre-release (no `-` in
+// its version) or from a pre-release since then, so the note goes on when any of those had another
+// helper. The changelog lists releases newest first; without a FIRST_HELPER_RELEASE entry (a test's
+// changelog) no release ships a helper.
+function replacesHelper() {
+  const index = changelog.indexOf(entry)
+  const first = changelog.findIndex((candidate) => candidate.version === FIRST_HELPER_RELEASE)
+  if (first < 0 || index >= first) return false
+  const earlier = changelog.slice(index + 1, first + 1).map((candidate) => candidate.version)
+  const stable = earlier.findIndex((version) => !/^v\d+\.\d+\.\d+-/.test(version))
+  const current = netdVersion(root)
+  for (const version of stable < 0 ? earlier : earlier.slice(0, stable + 1)) {
+    let before
+    try {
+      before = netdVersionAt(version, root)
+    } catch (error) {
+      // Saying that a Mac may ask is the safe side of not knowing.
+      const reason = String(error instanceof Error ? error.message : error).split('\n')[0]
+      console.error(
+        `release-notes: cannot read the network helper of ${version} (${reason}), so the notes say that updating may ask for a password`
+      )
+      return true
+    }
+    if (before !== current) return true
+  }
+  return false
 }

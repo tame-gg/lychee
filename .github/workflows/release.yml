@@ -41,7 +41,11 @@ jobs:
     # six.
     timeout-minutes: 60
     steps:
+      # The whole history and its tags: release-notes.mjs reads the network helper of earlier
+      # releases from their tags to decide whether the notes say that a Mac asks for a password.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -244,7 +248,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      # With the earlier releases' tags, which release-notes.mjs compares the network helper with.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/download-artifact@v4
         with:
