@@ -35,7 +35,7 @@ func TestServeWithoutPrivilege(t *testing.T) {
 	}
 	saved := newEngine
 	t.Cleanup(func() { newEngine = saved })
-	newEngine = func() *realEngine {
+	newEngine = func() helperEngine {
 		t.Error("serve built the engine without privilege")
 		return newTestEngine(&fakeNet{})
 	}
@@ -80,7 +80,7 @@ func TestServeClearsStaleOnceTheLockIsHeld(t *testing.T) {
 			systemPreflight = f.deps()
 			var calls []string
 			var eng *realEngine
-			newEngine = func() *realEngine {
+			newEngine = func() helperEngine {
 				eng = newTestEngine(&fakeNet{during: func() { calls = append(calls, "discover") }})
 				eng.stale = func() []string {
 					calls = append(calls, "stale")
