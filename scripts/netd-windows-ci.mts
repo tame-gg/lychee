@@ -333,8 +333,10 @@ async function fromFilteredToken(): Promise<void> {
   while (!existsSync(done) && Date.now() < deadline) await sleep(500)
   const printed = existsSync(output) ? readFileSync(output, 'utf8') : ''
   for (const line of printed.split(/\r?\n/).filter(Boolean)) log(`filtered: ${line}`)
+  if (!existsSync(done) || !existsSync(result)) taskDiagnostics()
   if (!existsSync(result)) throw new Error('the filtered-token run did not finish')
   const report = JSON.parse(readFileSync(result, 'utf8')) as FilteredReport
+  if (report.error) taskDiagnostics()
   try {
     rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   } catch (error) {
@@ -342,6 +344,25 @@ async function fromFilteredToken(): Promise<void> {
   }
   for (const step of report.steps) pass(`filtered token: ${step}`)
   if (report.error) throw new Error(`filtered token: ${report.error}`)
+}
+
+// What Windows says about the helper's task and process, for a run that went wrong.
+function taskDiagnostics(): void {
+  const script = [
+    "Get-ScheduledTask -TaskPath '\\Lychee\\' -ErrorAction SilentlyContinue | ForEach-Object { $i = $_ | Get-ScheduledTaskInfo; '{0} state={1} last={2:x} at={3}' -f $_.TaskName, $_.State, $i.LastTaskResult, $i.LastRunTime }",
+    "Get-CimInstance Win32_Process -Filter \"Name='lychee-netd.exe'\" | ForEach-Object { 'process {0} session={1} {2}' -f $_.ProcessId, $_.SessionId, $_.CommandLine }",
+    "Get-ChildItem '\\\\.\\pipe\\' | Where-Object Name -like 'lychee-netd*' | ForEach-Object { 'pipe ' + $_.Name }",
+    "'this session: ' + (Get-Process -Id $PID).SessionId",
+    "query user 2>&1 | ForEach-Object { 'logon: ' + $_ }"
+  ].join('; ')
+  const result = spawnSync(
+    powershellPath(process.env),
+    ['-NoProfile', '-NonInteractive', '-Command', script],
+    { encoding: 'utf8', env: powershellEnv(process.env), windowsHide: true }
+  )
+  for (const line of `${result.stdout}${result.stderr}`.split(/\r?\n/).filter(Boolean)) {
+    log(`task: ${line}`)
+  }
 }
 
 async function connect(path: string): Promise<Client> {
@@ -379,6 +400,18 @@ async function exitWithin(launched: LaunchedHelper, ms: number): Promise<{ code:
 // Runs as the filtered token: what an unelevated Lychee does when combining is turned on.
 async function filteredMain(out: string): Promise<void> {
   const report: FilteredReport = { steps: [], error: '' }
+  // The parent reads this file to see how far a run got that never finished.
+  const save = (): void => writeFileSync(out, JSON.stringify(report))
+  const doing = (what: string): void => {
+    console.log(`${new Date().toISOString()} ${what}`)
+    report.error = `stopped while: ${what}`
+    save()
+  }
+  const step = (done: string): void => {
+    report.steps.push(done)
+    console.log(`${new Date().toISOString()} done: ${done}`)
+    save()
+  }
   try {
     const identity = await windowsIdentity(process.env)
     const layout = windowsHelperLayout(process.env, identity.sid)
@@ -390,45 +423,57 @@ async function filteredMain(out: string): Promise<void> {
       const code = (error as NodeJS.ErrnoException).code
       if (code !== 'EPERM' && code !== 'EACCES') throw error
     }
-    report.steps.push(`cannot write to ${layout.dir}`)
+    step(`cannot write to ${layout.dir}`)
 
     const launcher = new NativeLauncher(environment(), (line) => console.log(line), {
       windows: new WindowsLauncher()
     })
+    doing('launching through the task')
     const first = await launcher.launch()
     if (first.kind !== 'launched') throw new Error(`launch: ${JSON.stringify(first)}`)
     if (first.path !== layout.control) throw new Error(`launch gave ${first.path}`)
-    report.steps.push('the install is current and the task started without a prompt')
+    step('the install is current and the task started without a prompt')
+    doing(`connecting to ${first.path}`)
     const client = await connect(first.path)
+    doing('verifying the pipe server')
     await verified(first)
     if (first.process.pid === null) throw new Error('verify did not find the helper pid')
+    doing('hello')
     const hello = await client.handshake()
     if (hello.helper_version !== version) throw new Error(`helper_version ${hello.helper_version}`)
     const auth = hello.auth as { model: string; authorized_sid?: string }
     if (auth.model !== 'windows_pipe_sid' || auth.authorized_sid !== identity.sid) {
       throw new Error(`auth ${JSON.stringify(hello.auth)}`)
     }
-    report.steps.push(
+    step(
       `verify found pid ${first.process.pid} running ${layout.exe}, hello ${hello.helper_version}`
     )
+    doing('quit')
     await client.quit(5000)
+    doing('waiting for the helper to exit')
     const exit = await exitWithin(first, 20_000)
     if (exit.code !== 0) throw new Error(`the helper exited ${String(exit.code)} after quit`)
-    report.steps.push('quit, and exit 0 read from the helper process')
+    step('quit, and exit 0 read from the helper process')
 
     // Without verify the launcher never learns the pid, so the exit code comes from the task.
+    doing('launching a second time')
     const second = await launcher.launch()
     if (second.kind !== 'launched') throw new Error(`second launch: ${JSON.stringify(second)}`)
+    doing('connecting the second time')
     const again = await connect(second.path)
+    doing('second hello')
     await again.handshake()
+    doing('second quit')
     await again.quit(5000)
+    doing("waiting for the task's LastTaskResult")
     const lastResult = await exitWithin(second, 60_000)
+    report.error = ''
     if (lastResult.code !== 0) throw new Error(`LastTaskResult gave ${String(lastResult.code)}`)
-    report.steps.push("exit 0 read from the task's LastTaskResult")
+    step("exit 0 read from the task's LastTaskResult")
   } catch (error) {
     report.error = describe(error)
   }
-  writeFileSync(out, JSON.stringify(report))
+  save()
 }
 
 function smoke(layout: Layout): void {
