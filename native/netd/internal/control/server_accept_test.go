@@ -3,6 +3,7 @@ package control
 import (
 	"bufio"
 	"errors"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -156,5 +157,124 @@ func TestAcceptLoopStopsWhenListenerCloses(t *testing.T) {
 	}
 	if n := len(ln.callTimes()); n != 1 {
 		t.Fatalf("Accept was called %d times, want 1", n)
+	}
+}
+
+// rejectedConn marks a connection that TestPeersRejectedWhileSessionChanges
+// has its PeerCheck refuse.
+type rejectedConn struct{ net.Conn }
+
+// TestPeersRejectedWhileSessionChanges refuses peers while a subscribed
+// session is up, being dropped and being replaced. handleConn logs each
+// refusal on the connection's own goroutine, which must leave the session to
+// runLoop. Under -race this catches a log line that touches the session
+// directly; without -race such a line can also crash the helper with a nil
+// session or a send on its closed queue.
+func TestPeersRejectedWhileSessionChanges(t *testing.T) {
+	ln := newScriptedListener()
+	logs := &lockedLog{}
+	h := startHarness(t, func(cfg *Config, _ *fakeEngine) {
+		cfg.Listener.Close()
+		cfg.Listener = ln
+		cfg.Stderr = logs
+		cfg.PeerCheck = func(nc net.Conn) (PeerInfo, error) {
+			if _, ok := nc.(rejectedConn); ok {
+				return PeerInfo{UID: 0, PID: 1}, errors.New("uid=0 pid=1 not authorized")
+			}
+			return PeerInfo{UID: 1000, PID: 4242}, nil
+		}
+	})
+	accept := func(nc net.Conn) bool {
+		select {
+		case ln.conns <- nc:
+			return true
+		case <-time.After(3 * time.Second):
+			t.Error("the accept loop stopped taking connections")
+			return false
+		}
+	}
+
+	const rounds, rejectsPerRound = 5, 8
+	var c *client
+	for round := 1; round <= rounds; round++ {
+		c = pipeSession(t, accept)
+		c.send(map[string]any{"id": 2, "cmd": "subscribe", "args": map[string]any{"interval_ms": 250}})
+		if ok, _ := responseByID(c, 2)["ok"].(bool); !ok {
+			t.Fatal("subscribe failed")
+		}
+		if round == rounds {
+			break
+		}
+		drained := make(chan struct{})
+		go func(r *bufio.Reader) {
+			io.Copy(io.Discard, r)
+			close(drained)
+		}(c.r)
+
+		rejected := make(chan struct{})
+		go func() {
+			defer close(rejected)
+			for i := 0; i < rejectsPerRound; i++ {
+				srvSide, cliSide := net.Pipe()
+				cliSide.Close()
+				if !accept(rejectedConn{srvSide}) {
+					return
+				}
+			}
+		}()
+		h.clk.Advance(250 * time.Millisecond)
+		c.conn.Close()
+		<-rejected
+		<-drained
+		if t.Failed() {
+			return
+		}
+	}
+
+	c.send(map[string]any{"id": 3, "cmd": "status"})
+	if ok, _ := responseByID(c, 3)["ok"].(bool); !ok {
+		t.Fatal("the last session does not answer status")
+	}
+	if got := logs.String(); !strings.Contains(got, "peer rejected: uid=0 pid=1 not authorized") {
+		t.Fatalf("no refusal was logged; stderr:\n%s", got)
+	}
+}
+
+// pipeSession hands the server one end of a new pipe and says hello on the
+// other until the server takes it as the session. It tries again while the
+// server answers busy, because it has not dropped the session before yet, or
+// closes the pipe unread, because refused peers still hold every slot for a
+// connection awaiting hello. It returns the client after the hello response
+// and the first state event.
+func pipeSession(t *testing.T, accept func(net.Conn) bool) *client {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		srvSide, cliSide := net.Pipe()
+		t.Cleanup(func() { cliSide.Close() })
+		if !accept(srvSide) {
+			t.FailNow()
+		}
+		c := &client{t: t, conn: cliSide, r: bufio.NewReader(cliSide)}
+		hello := c.frame(map[string]any{"id": 1, "cmd": "hello", "args": map[string]any{"protocol": []int{1}, "client": "lychee", "client_version": "0.2.0"}})
+		if _, err := cliSide.Write(hello); err == nil {
+			resp := c.mustFrame()
+			if ok, _ := resp["ok"].(bool); ok {
+				if st := c.mustFrame(); st["event"] != "state" {
+					t.Fatalf("expected a state event after hello, got %v", st)
+				}
+				return c
+			}
+			if errCode(resp) != "busy" {
+				t.Fatalf("hello failed: %v", resp)
+			}
+		} else if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatal(err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the server did not take a new session within 3s")
+		}
+		cliSide.Close()
+		time.Sleep(5 * time.Millisecond)
 	}
 }

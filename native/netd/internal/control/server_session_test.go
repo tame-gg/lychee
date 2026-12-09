@@ -2,6 +2,7 @@ package control
 
 import (
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 )
@@ -208,6 +209,45 @@ func TestGraceRestartsAfterFailedHello(t *testing.T) {
 	}
 	h.clk.Advance(3 * time.Second)
 	h.waitExit()
+}
+
+// TestGraceAfterFirstClientLeavesBeforeHello covers a client that connects
+// and goes before its hello completes when no session has ever existed. Its
+// arrival cancels the startup timer, so the grace period has to take over,
+// restarting in full whenever another connection comes and goes the same
+// way. Without that the helper would never exit.
+func TestGraceAfterFirstClientLeavesBeforeHello(t *testing.T) {
+	logs := &lockedLog{}
+	h := startHarness(t, func(c *Config, _ *fakeEngine) { c.Stderr = logs })
+	first := h.dial()
+	first.conn.Close()
+	h.clk.waitForTimer(t, GracePeriod)
+	h.clk.Advance(8 * time.Second)
+	h.settle()
+
+	second := h.dial()
+	second.send(map[string]any{"id": 1, "cmd": "status"})
+	if errCode(second.mustFrame()) != "hello_required" {
+		t.Fatal("want hello_required")
+	}
+	second.expectEOF()
+	// The first grace timer is now 2 s from firing; this is the restarted one.
+	h.clk.waitForTimer(t, GracePeriod)
+	h.clk.Advance(8 * time.Second)
+	h.settle()
+	select {
+	case <-h.exited:
+		t.Fatal("grace should have restarted, helper exited too early")
+	default:
+	}
+	h.clk.Advance(2 * time.Second)
+	h.waitExit()
+	if h.eng.offCalls == 0 {
+		t.Fatal("engine Off should be called on shutdown")
+	}
+	if !strings.Contains(logs.String(), "client gone") {
+		t.Fatalf("want the grace period's \"client gone\" line, got:\n%s", logs.String())
+	}
 }
 
 func TestStartupTimeout(t *testing.T) {
