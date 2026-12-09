@@ -517,7 +517,12 @@ test.describe('Linux', () => {
     await checkStopped(session, pid, LINUX_TUN)
   })
 
-  test('kill -9: the helper is reported stopped, and Repair network clears what it left', async ({
+  // The TUN adapter and its routes go with a helper that dies; its policy rules stay (spec 10.5).
+  // The helper Repair network starts removes them as it starts, before its control socket exists
+  // and so before Repair network's `cleanup` reaches it. `cleanup` itself is checked with a rule of
+  // exactly the shape the helper owns, added while that helper runs: the next Repair network, sent
+  // to the same helper, removes it.
+  test('kill -9: the helper is reported stopped, and the helper Repair network starts clears what it left', async ({
     lab
   }) => {
     const session = lab.session('controller', pkexecLauncher(lab))
@@ -528,6 +533,7 @@ test.describe('Linux', () => {
     expect(on.status, lab.explain(on)).toBe('on')
     const pid = helperPid(lab, on)
     await expect.poll(() => routesVia(LINUX_TUN)).toEqual(expect.arrayContaining(CAPTURE_ROUTES))
+    expect(await policyRules(), 'policy rules while merging').not.toEqual([])
 
     const mark = pushes.mark()
     await sudoOk(['kill', '-KILL', String(pid)])
@@ -540,15 +546,50 @@ test.describe('Linux', () => {
       settings: { enabled: true }
     })
     expect(processGone(pid)).toBe(true)
-    lab.log('test')(`policy rules after the crash: ${(await policyRules()).join(' | ') || 'none'}`)
+    const left = await policyRules()
+    lab.log('test')(`policy rules after the crash: ${left.join(' | ') || 'none'}`)
     lab.log('test')(`HTTPS after the crash: ${await httpStatus()}`)
+    expect(left, 'kill -9 leaves the policy rules behind').not.toEqual([])
 
+    // Repair network is available only with the switch off, so it goes off first, as the user
+    // would turn it.
+    await controller.setMerging(false)
     await controller.repair()
     expect(session.launcher.calls, 'Repair network started a new helper').toBe(2)
+    await expect
+      .poll(
+        () => lab.lines.some((line) => /cleanup: removed ip -[46] rule pref 3270[01] /.test(line)),
+        {
+          message: 'the repairing helper logs the rules it removed as it started'
+        }
+      )
+      .toBe(true)
     expect(await policyRules(), 'policy rules left after Repair network').toEqual([])
     expect(await captureRoutes(), 'capture routes left after Repair network').toEqual([])
     expect(await adapterExists(LINUX_TUN)).toBe(false)
     expect(await httpStatus(), 'HTTPS after Repair network').toBe('200')
+
+    // Protocol 108 (0x6c) marks the rules the helper adds, and the only ones it removes.
+    const rule = 'pref 32700 from all lookup main suppress_prefixlength 1 protocol 108'
+    await sudoOk(['ip', '-4', 'rule', 'add', ...rule.split(' ')])
+    expect(await policyRules(), 'the rule the test added').toHaveLength(1)
+    const before = lab.lines.length
+    await controller.repair()
+    expect(session.launcher.calls, 'Repair network reused the running helper').toBe(2)
+    expect(await policyRules(), 'policy rules left after cleanup').toEqual([])
+    await expect
+      .poll(
+        () =>
+          lab.lines
+            .slice(before)
+            .some((line) =>
+              line.includes(
+                'cleanup: removed ip -4 rule pref 32700 from all lookup main suppress_prefixlength 1'
+              )
+            ),
+        { message: 'cleanup logs the rule it removed' }
+      )
+      .toBe(true)
 
     const repairer = helperPid(lab, controller.state())
     await controller.shutdown()
