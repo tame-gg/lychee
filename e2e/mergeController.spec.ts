@@ -125,6 +125,8 @@ function severable(): {
 // answered yet. Each call's start and end go into `events`, in the order they happen.
 interface HeldStep<T> {
   readonly calls: number
+  // Calls not yet released: prompts on screen.
+  readonly waiting: number
   run: () => Promise<T>
   release: (result: T) => void
 }
@@ -135,6 +137,9 @@ function heldStep<T>(name: string, events: string[]): HeldStep<T> {
   return {
     get calls() {
       return calls
+    },
+    get waiting() {
+      return waiting.length
     },
     run: async () => {
       calls++
@@ -279,6 +284,74 @@ function requests(harness: Harness): string[] {
   const seen: string[] = []
   harness.launcher.fake.on('request', (req: { cmd: string }) => seen.push(req.cmd))
   return seen
+}
+
+const NOT_INSTALLED: FailedLaunch = {
+  kind: 'failed',
+  status: 'not_installed',
+  message: 'the network helper is not set up'
+}
+
+// The launcher's setup step and removal, each held like an unanswered administrator prompt, and
+// a launch that finds the helper only while it is installed, as on macOS.
+interface Prompts {
+  events: string[]
+  install: HeldStep<InstallResult>
+  uninstall: HeldStep<RemoveResult>
+  installed: () => boolean
+}
+
+function prompts(harness: Harness, installed = false): Prompts {
+  const events: string[] = []
+  const install = heldStep<InstallResult>('install', events)
+  const uninstall = heldStep<RemoveResult>('uninstall', events)
+  let present = installed
+  const launcher = harness.launcher
+  launcher.install = async () => {
+    const result = await install.run()
+    if (result.kind === 'installed') present = true
+    return result
+  }
+  launcher.uninstall = async () => {
+    const result = await uninstall.run()
+    if (result.kind === 'removed') present = false
+    return result
+  }
+  const launch = launcher.launch.bind(launcher)
+  launcher.launch = async () => {
+    if (present) return launch()
+    launcher.calls++
+    return NOT_INSTALLED
+  }
+  return { events, install, uninstall, installed: () => present }
+}
+
+// Notes in `settled` when each request settles and how, in the order they do.
+function settlements(): {
+  settled: string[]
+  track: (name: string, request: Promise<void>) => Promise<void>
+} {
+  const settled: string[] = []
+  return {
+    settled,
+    track: (name, request) =>
+      request.then(
+        () => void settled.push(`${name} done`),
+        (error: Error) => void settled.push(`${name} failed: ${error.message}`)
+      )
+  }
+}
+
+// mulberry32: the same numbers for the same seed on every run.
+function seeded(seed: number): () => number {
+  let state = seed >>> 0
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0
+    let mixed = state
+    mixed = Math.imul(mixed ^ (mixed >>> 15), mixed | 1)
+    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61)
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296
+  }
 }
 
 test('merging is off by default and nothing is launched', async ({ make }) => {
@@ -1769,6 +1842,492 @@ test.describe('setup', () => {
     await expect(h.controller.installHelper()).rejects.toThrow('needs no setup')
     await expect(h.controller.removeHelper()).rejects.toThrow('not installed separately')
   })
+})
+
+test.describe('Set up, Remove and the switch together', () => {
+  test('Set up, then the switch while its prompt is up: one prompt, then combining starts', async ({
+    make
+  }) => {
+    const h = make()
+    const p = prompts(h)
+    await h.controller.start()
+    const setup = h.controller.installHelper()
+    await expect.poll(() => p.install.calls).toBe(1)
+    const turnedOn = h.controller.setMerging(true)
+    await sleep(200)
+    expect(p.install.calls).toBe(1)
+    // The start waits for the setup step instead of launching while it runs.
+    expect(h.launcher.calls).toBe(0)
+    expect(h.stored().enabled).toBe(true)
+    expect(h.status()).toBe('starting')
+    p.install.release({ kind: 'installed' })
+    await Promise.all([setup, turnedOn])
+    expect(p.events).toEqual(['install start', 'install end'])
+    expect(h.launcher.calls).toBe(1)
+    expect(h.status()).toBe('on')
+    expect(h.launcher.fake.view.state).toBe('on')
+  })
+
+  test('the switch, then Set up while the switch shows its setup prompt: one prompt', async ({
+    make
+  }) => {
+    const h = make()
+    const p = prompts(h)
+    await h.controller.start()
+    const turnedOn = h.controller.setMerging(true)
+    await expect.poll(() => p.install.calls).toBe(1)
+    expect(h.launcher.calls).toBe(1)
+    const setup = h.controller.installHelper()
+    await sleep(200)
+    expect(p.install.calls).toBe(1)
+    p.install.release({ kind: 'installed' })
+    await Promise.all([turnedOn, setup])
+    expect(p.events).toEqual(['install start', 'install end'])
+    expect(h.launcher.calls).toBe(2)
+    expect(h.status()).toBe('on')
+    expect(h.launcher.fake.view.state).toBe('on')
+  })
+
+  // A shared prompt that fails ends the same whichever was asked for first, as either would
+  // alone: one prompt, the failure's own status, and the switch off only for a failure the user
+  // has to act on.
+  for (const failure of [
+    { status: 'unavailable', message: 'the setup script failed', enabled: true },
+    { status: 'needs_permission', message: PERMISSION_MESSAGE, enabled: false }
+  ] as const) {
+    for (const switchFirst of [false, true]) {
+      const order = switchFirst ? 'the switch, then Set up' : 'Set up, then the switch'
+      test(`${order}, and the shared prompt ends ${failure.status}: no second prompt`, async ({
+        make
+      }) => {
+        const h = make()
+        const p = prompts(h)
+        const { settled, track } = settlements()
+        await h.controller.start()
+        const ask = [
+          (): Promise<void> => track('setup', h.controller.installHelper()),
+          (): Promise<void> => track('switch', h.controller.setMerging(true))
+        ]
+        if (switchFirst) ask.reverse()
+        const asked = [ask[0]()]
+        await expect.poll(() => p.install.calls).toBe(1)
+        asked.push(ask[1]())
+        await sleep(200)
+        const launches = h.launcher.calls
+        p.install.release({ kind: 'failed', status: failure.status, message: failure.message })
+        await expect.poll(() => settled.length === 2 || p.install.calls > 1).toBe(true)
+        expect(p.install.calls).toBe(1)
+        await Promise.all(asked)
+        await sleep(100)
+        expect(p.events).toEqual(['install start', 'install end'])
+        expect(h.launcher.calls).toBe(launches)
+        expect(h.controller.state()).toMatchObject({
+          status: failure.status,
+          message: failure.message,
+          helper: null,
+          settings: { enabled: failure.enabled }
+        })
+        expect(h.stored().enabled).toBe(failure.enabled)
+        expect(h.pushes.at(-1)).toMatchObject({
+          status: failure.status,
+          message: failure.message,
+          settings: { enabled: failure.enabled }
+        })
+      })
+    }
+  }
+
+  test('Set up, then the switch, and the launch still needs the setup after it: no second prompt', async ({
+    make
+  }) => {
+    const h = make()
+    const p = prompts(h)
+    const stale: FailedLaunch = {
+      kind: 'failed',
+      status: 'out_of_date',
+      message: 'the installed network helper is version 0.1.0'
+    }
+    h.launcher.launch = async () => {
+      h.launcher.calls++
+      return stale
+    }
+    const { settled, track } = settlements()
+    await h.controller.start()
+    const setup = track('setup', h.controller.installHelper())
+    await expect.poll(() => p.install.calls).toBe(1)
+    const turnedOn = track('switch', h.controller.setMerging(true))
+    await sleep(200)
+    p.install.release({ kind: 'installed' })
+    await expect.poll(() => settled.length === 2 || p.install.calls > 1).toBe(true)
+    expect(p.install.calls).toBe(1)
+    await Promise.all([setup, turnedOn])
+    expect(h.launcher.calls).toBe(1)
+    expect(h.controller.state()).toMatchObject({
+      status: 'out_of_date',
+      message: stale.message,
+      settings: { enabled: true }
+    })
+  })
+
+  test('the switch turned off while a switch-on waits for Set up shows no starting after off', async ({
+    make
+  }) => {
+    const h = make()
+    const p = prompts(h)
+    await h.controller.start()
+    const setup = h.controller.installHelper()
+    await expect.poll(() => p.install.calls).toBe(1)
+    const turnedOn = h.controller.setMerging(true)
+    await sleep(100)
+    await h.controller.setMerging(false)
+    const before = h.pushes.length
+    p.install.release({ kind: 'installed' })
+    await Promise.all([setup, turnedOn])
+    await sleep(100)
+    // Set up still ran, and combining did not start.
+    expect(p.installed()).toBe(true)
+    expect(h.launcher.calls).toBe(0)
+    expect(h.pushes.slice(before).map((push) => push.status)).not.toContain('starting')
+    expect(h.pushes.at(-1)).toMatchObject({ status: 'off', settings: { enabled: false } })
+    expect(h.stored().enabled).toBe(false)
+  })
+
+  test('the switch turned on while Remove waits for Set up takes effect after the removal', async ({
+    make
+  }) => {
+    const h = make()
+    const p = prompts(h)
+    await h.controller.start()
+    const setup = h.controller.installHelper()
+    await expect.poll(() => p.install.calls).toBe(1)
+    const removal = h.controller.removeHelper()
+    const turnedOn = h.controller.setMerging(true)
+    await sleep(200)
+    expect(p.install.calls).toBe(1)
+    expect(p.uninstall.calls).toBe(0)
+    // Saved on only once the removal asked for before it is over.
+    expect(h.stored().enabled).toBe(false)
+    p.install.release({ kind: 'installed' })
+    await setup
+    await expect.poll(() => p.uninstall.calls).toBe(1)
+    await sleep(100)
+    expect(p.install.calls).toBe(1)
+    expect(h.launcher.calls).toBe(0)
+    expect(h.stored().enabled).toBe(false)
+    p.uninstall.release({ kind: 'removed' })
+    await removal
+    // The helper is gone, so the switch offers the setup as any switch-on does.
+    await expect.poll(() => p.install.calls).toBe(2)
+    expect(h.stored().enabled).toBe(true)
+    expect(h.status()).toBe('starting')
+    p.install.release({ kind: 'installed' })
+    await turnedOn
+    expect(p.events).toEqual([
+      'install start',
+      'install end',
+      'uninstall start',
+      'uninstall end',
+      'install start',
+      'install end'
+    ])
+    expect(h.launcher.calls).toBe(2)
+    expect(h.status()).toBe('on')
+    expect(h.stored().enabled).toBe(true)
+    expect(h.launcher.fake.view.state).toBe('on')
+    expect(h.pushes.at(-1)).toMatchObject({ status: 'on', settings: { enabled: true } })
+  })
+
+  test('the switch turned on while Remove waits for a reconnect takes effect after the removal', async ({
+    make
+  }) => {
+    const h = make({ timing: { graceMs: 5000 } })
+    const p = prompts(h, true)
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    const fake = h.launcher.fake
+    fake.setRejectPeers(true)
+    fake.disconnect()
+    await expect.poll(() => h.status()).toBe('reconnecting')
+    const removal = h.controller.removeHelper()
+    const turnedOn = h.controller.setMerging(true)
+    await sleep(200)
+    expect(p.uninstall.calls).toBe(0)
+    expect(h.stored().enabled).toBe(false)
+    fake.setRejectPeers(false)
+    await expect.poll(() => p.uninstall.calls).toBe(1)
+    // The reconnected helper was stopped for the removal, and nothing turned it back on.
+    expect(fake.view.exited).toBe(true)
+    expect(fake.view.state).toBe('off')
+    expect(h.stored().enabled).toBe(false)
+    p.uninstall.release({ kind: 'removed' })
+    await removal
+    await expect.poll(() => p.install.calls).toBe(1)
+    p.install.release({ kind: 'installed' })
+    await turnedOn
+    expect(p.events).toEqual(['uninstall start', 'uninstall end', 'install start', 'install end'])
+    expect(h.launcher.processes).toHaveLength(2)
+    expect(h.status()).toBe('on')
+    expect(h.launcher.fake.view.state).toBe('on')
+  })
+
+  test('Repair network during Set up waits for its prompt, and a Remove asked for later runs last', async ({
+    make
+  }) => {
+    const h = make()
+    const p = prompts(h)
+    await h.controller.start()
+    const setup = h.controller.installHelper()
+    await expect.poll(() => p.install.calls).toBe(1)
+    const repaired = h.controller.repair()
+    const removal = h.controller.removeHelper()
+    await sleep(200)
+    // Nothing is launched while the setup step runs.
+    expect(h.launcher.calls).toBe(0)
+    p.install.release({ kind: 'installed' })
+    await setup
+    await repaired
+    await expect.poll(() => p.uninstall.calls).toBe(1)
+    expect((await h.launcher.processes[0].exited).code).toBe(0)
+    p.uninstall.release({ kind: 'removed' })
+    await removal
+    expect(p.events).toEqual(['install start', 'install end', 'uninstall start', 'uninstall end'])
+    expect(h.launcher.calls).toBe(1)
+    expect(h.controller.state()).toMatchObject({
+      status: 'off',
+      helper: null,
+      settings: { enabled: false }
+    })
+  })
+
+  test('the switch turned off while a switch-on checks for an exit node stays off', async ({
+    make
+  }) => {
+    let reads = 0
+    let answer!: (status: string | null) => void
+    const h = make({
+      readTailscaleStatus: () => {
+        reads++
+        return new Promise<string | null>((resolve) => (answer = resolve))
+      }
+    })
+    await h.controller.start()
+    const turnedOn = h.controller.setMerging(true)
+    await expect.poll(() => reads).toBe(1)
+    await h.controller.setMerging(false)
+    answer(null)
+    await turnedOn
+    expect(h.launcher.calls).toBe(0)
+    expect(h.status()).toBe('off')
+    expect(h.stored().enabled).toBe(false)
+    expect(h.pushes.at(-1)).toMatchObject({ status: 'off', settings: { enabled: false } })
+  })
+
+  test('Set up, Remove, Set up asked for during the first prompt run in that order', async ({
+    make
+  }) => {
+    const h = make()
+    const p = prompts(h)
+    const { settled, track } = settlements()
+    await h.controller.start()
+    const first = track('first setup', h.controller.installHelper())
+    await expect.poll(() => p.install.calls).toBe(1)
+    const removal = track('remove', h.controller.removeHelper())
+    const second = track('second setup', h.controller.installHelper())
+    await sleep(200)
+    expect(p.install.calls).toBe(1)
+    p.install.release({ kind: 'installed' })
+    await expect.poll(() => p.uninstall.calls).toBe(1)
+    expect(settled).toEqual(['first setup done'])
+    p.uninstall.release({ kind: 'removed' })
+    await expect.poll(() => p.install.calls).toBe(2)
+    expect(settled).toEqual(['first setup done', 'remove done'])
+    p.install.release({ kind: 'installed' })
+    await Promise.all([first, removal, second])
+    expect(settled).toEqual(['first setup done', 'remove done', 'second setup done'])
+    expect(p.events).toEqual([
+      'install start',
+      'install end',
+      'uninstall start',
+      'uninstall end',
+      'install start',
+      'install end'
+    ])
+    expect(p.installed()).toBe(true)
+    // Remove turned the switch off, and Set up does not turn it on.
+    expect(h.status()).toBe('off')
+    expect(h.stored().enabled).toBe(false)
+    expect(h.launcher.calls).toBe(0)
+  })
+
+  test('a request joins only the newest one: Set up, Set up, Remove, Set up shows three prompts', async ({
+    make
+  }) => {
+    const h = make()
+    const p = prompts(h)
+    const { settled, track } = settlements()
+    await h.controller.start()
+    const first = track('first setup', h.controller.installHelper())
+    await expect.poll(() => p.install.calls).toBe(1)
+    const again = track('second setup', h.controller.installHelper())
+    const removal = track('remove', h.controller.removeHelper())
+    const last = track('third setup', h.controller.installHelper())
+    await sleep(200)
+    p.install.release({ kind: 'installed' })
+    await expect.poll(() => p.uninstall.calls).toBe(1)
+    // The second Set up shared the first one's prompt and outcome.
+    expect(settled).toEqual(['first setup done', 'second setup done'])
+    p.uninstall.release({ kind: 'removed' })
+    await expect.poll(() => p.install.calls).toBe(2)
+    p.install.release({ kind: 'installed' })
+    await Promise.all([first, again, removal, last])
+    expect(settled).toEqual([
+      'first setup done',
+      'second setup done',
+      'remove done',
+      'third setup done'
+    ])
+    expect(p.install.calls).toBe(2)
+    expect(p.uninstall.calls).toBe(1)
+    expect(p.installed()).toBe(true)
+  })
+
+  test('Remove, Set up, Remove asked for during the first prompt run in that order', async ({
+    make
+  }) => {
+    const h = make()
+    const p = prompts(h, true)
+    const { settled, track } = settlements()
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    const first = track('first remove', h.controller.removeHelper())
+    await expect.poll(() => p.uninstall.calls).toBe(1)
+    const setup = track('setup', h.controller.installHelper())
+    const second = track('second remove', h.controller.removeHelper())
+    await sleep(200)
+    expect(p.install.calls).toBe(0)
+    expect(p.uninstall.calls).toBe(1)
+    p.uninstall.release({ kind: 'failed', status: 'needs_permission', message: PERMISSION_MESSAGE })
+    await expect.poll(() => p.install.calls).toBe(1)
+    // Each request settles with its own outcome.
+    expect(settled).toEqual([`first remove failed: ${PERMISSION_MESSAGE}`])
+    p.install.release({ kind: 'installed' })
+    await expect.poll(() => p.uninstall.calls).toBe(2)
+    expect(settled).toEqual([`first remove failed: ${PERMISSION_MESSAGE}`, 'setup done'])
+    p.uninstall.release({ kind: 'removed' })
+    await Promise.all([first, setup, second])
+    expect(settled).toEqual([
+      `first remove failed: ${PERMISSION_MESSAGE}`,
+      'setup done',
+      'second remove done'
+    ])
+    expect(p.events).toEqual([
+      'uninstall start',
+      'uninstall end',
+      'install start',
+      'install end',
+      'uninstall start',
+      'uninstall end'
+    ])
+    expect(p.installed()).toBe(false)
+    expect(h.controller.state()).toMatchObject({
+      status: 'off',
+      helper: null,
+      settings: { enabled: false }
+    })
+    expect(h.stored().enabled).toBe(false)
+    expect(h.launcher.calls).toBe(1)
+  })
+
+  test('quitting with requests queued behind the switch setup prompt shows no other prompt', async ({
+    make
+  }) => {
+    const h = make()
+    const p = prompts(h)
+    await h.controller.start()
+    const turnedOn = h.controller.setMerging(true)
+    await expect.poll(() => p.install.calls).toBe(1)
+    // Three requests: a Set up sharing the switch's prompt, a Remove and a Set up behind it,
+    // and a switch-on waiting for that Remove.
+    const asked = [
+      h.controller.installHelper(),
+      h.controller.removeHelper(),
+      h.controller.installHelper(),
+      h.controller.setMerging(true)
+    ]
+    await sleep(200)
+    expect(p.install.calls).toBe(1)
+    await h.controller.shutdown()
+    p.install.release({ kind: 'installed' })
+    const outcomes = await Promise.allSettled([turnedOn, ...asked])
+    expect(outcomes.map((outcome) => outcome.status)).toEqual(Array(5).fill('fulfilled'))
+    await sleep(100)
+    expect(p.events).toEqual(['install start', 'install end'])
+    expect(p.uninstall.calls).toBe(0)
+    // Nothing launched after the one that found the helper not installed.
+    expect(h.launcher.calls).toBe(1)
+  })
+
+  // Every case holds the first request's prompt, asks for the rest, then answers each prompt
+  // yes as it appears. The end state follows the last thing asked for: the switch ends on only
+  // if the last of the switch changes and Removes was a switch-on, and then combining runs.
+  // Otherwise it is off, with the helper installed if the last Set up or Remove was a Set up.
+  type Action = 'setup' | 'remove' | 'on' | 'off'
+  const ACTIONS: readonly Action[] = ['setup', 'remove', 'on', 'off']
+  const FIRST: readonly Action[] = ['setup', 'remove', 'on']
+  for (let seed = 1; seed <= 24; seed++) {
+    const random = seeded(seed)
+    const actions: Action[] = [FIRST[seed % FIRST.length]]
+    const count = 3 + Math.floor(random() * 4)
+    for (let index = 0; index < count; index++) {
+      actions.push(ACTIONS[Math.floor(random() * ACTIONS.length)])
+    }
+    test(`interleaving ${seed}: ${actions.join(', ')}`, async ({ make }) => {
+      const h = make()
+      const p = prompts(h, actions[0] === 'remove')
+      await h.controller.start()
+      // A first Remove has combining running to stop.
+      if (actions[0] === 'remove') await h.controller.setMerging(true)
+      const ask = (action: Action): Promise<void> => {
+        if (action === 'setup') return h.controller.installHelper()
+        if (action === 'remove') return h.controller.removeHelper()
+        return h.controller.setMerging(action === 'on')
+      }
+      const asked = [ask(actions[0])]
+      await expect.poll(() => p.install.waiting + p.uninstall.waiting).toBe(1)
+      for (const action of actions.slice(1)) {
+        asked.push(ask(action))
+        await sleep(20)
+      }
+      let settled = false
+      void Promise.allSettled(asked).then(() => (settled = true))
+      for (;;) {
+        await expect.poll(() => settled || p.install.waiting + p.uninstall.waiting > 0).toBe(true)
+        expect(p.install.waiting + p.uninstall.waiting).toBeLessThanOrEqual(1)
+        if (p.install.waiting > 0) p.install.release({ kind: 'installed' })
+        else if (p.uninstall.waiting > 0) p.uninstall.release({ kind: 'removed' })
+        else break
+      }
+      for (const outcome of await Promise.allSettled(asked))
+        expect(outcome.status).toBe('fulfilled')
+      // One prompt at a time: each start is followed by its own end.
+      for (let index = 0; index < p.events.length; index += 2) {
+        expect(p.events[index + 1]).toBe(p.events[index].replace(/ start$/, ' end'))
+      }
+      const enabled = actions.filter((action) => action !== 'setup').at(-1) === 'on'
+      // A first switch-on shows its own setup prompt, so it counts as a Set up here.
+      const lastChange = actions
+        .map((action, index) => (index === 0 && action === 'on' ? 'setup' : action))
+        .filter((action) => action === 'setup' || action === 'remove')
+        .at(-1)
+      const status = enabled ? 'on' : 'off'
+      await expect.poll(() => h.status()).toBe(status)
+      expect(h.stored().enabled).toBe(enabled)
+      expect(p.installed()).toBe(enabled || lastChange === 'setup')
+      expect(h.controller.state().helper !== null).toBe(enabled)
+      if (enabled) expect(h.launcher.fake.view.state).toBe('on')
+      expect(h.pushes.at(-1)).toMatchObject({ status, settings: { enabled } })
+    })
+  }
 })
 
 test.describe('pushes', () => {
