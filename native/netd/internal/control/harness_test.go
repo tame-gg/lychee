@@ -120,14 +120,16 @@ func (c *client) sendMayClose(b []byte) {
 }
 
 // closedByPeer reports whether a write failed because the other end had
-// closed the connection. The messages cover errors that do not unwrap to
-// EPIPE or ECONNRESET, such as WSAECONNRESET ("forcibly closed") on Windows.
+// closed the connection. macOS can also report ENOTCONN for a Unix socket the
+// server has just closed. The messages cover errors that do not unwrap to
+// those, such as WSAECONNRESET ("forcibly closed") on Windows.
 func closedByPeer(err error) bool {
-	if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) {
+	if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ENOTCONN) {
 		return true
 	}
 	msg := err.Error()
-	for _, s := range []string{"broken pipe", "connection reset", "forcibly closed"} {
+	for _, s := range []string{"broken pipe", "connection reset", "forcibly closed", "not connected"} {
 		if strings.Contains(msg, s) {
 			return true
 		}
