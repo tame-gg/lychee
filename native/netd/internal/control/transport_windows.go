@@ -335,6 +335,10 @@ func (c *pipeConn) Write(p []byte) (int, error) {
 	return c.op(p, true, d)
 }
 
+// closeFlushWait bounds how long Close waits for the client to read what was
+// written last.
+const closeFlushWait = 2 * time.Second
+
 func (c *pipeConn) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -343,7 +347,22 @@ func (c *pipeConn) Close() error {
 	}
 	c.closed = true
 	windows.CancelIoEx(c.h, nil)
+	// DisconnectNamedPipe discards whatever the client has not read yet, such as
+	// the answer to quit written just before the helper exits. FlushFileBuffers
+	// waits until the client has read it. It returns at once when the client is
+	// gone, and a client that stopped reading is waited for only closeFlushWait:
+	// DisconnectNamedPipe then closes its end, which ends the flush too.
+	flushed := make(chan struct{})
+	go func() {
+		windows.FlushFileBuffers(c.h)
+		close(flushed)
+	}()
+	select {
+	case <-flushed:
+	case <-time.After(closeFlushWait):
+	}
 	windows.DisconnectNamedPipe(c.h)
+	<-flushed
 	return windows.CloseHandle(c.h)
 }
 

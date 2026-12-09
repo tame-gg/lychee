@@ -566,3 +566,47 @@ func TestWindowsRequiresElevatedToken(t *testing.T) {
 		t.Fatalf("the pipe exists after serve's checks refused the token\n%s", out)
 	}
 }
+
+// The last frame written before Close reaches a client that reads it after
+// Close began, as the answer to quit does while the helper shuts down.
+func TestPipeCloseKeepsUnreadData(t *testing.T) {
+	tr, path := listenTestPipe(t)
+	cl := dialTestPipe(t, path)
+	srvConn := acceptWithin(t, tr.Listener)
+
+	if _, err := srvConn.Write([]byte("bye\n")); err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- srvConn.Close() }()
+	time.Sleep(200 * time.Millisecond)
+
+	cl.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 16)
+	n, err := cl.Read(buf)
+	if string(buf[:n]) != "bye\n" {
+		t.Fatalf("client read %q, %v after the server closed, want bye", buf[:n], err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not return after the client read")
+	}
+}
+
+// A client that never reads does not hold Close up for longer than
+// closeFlushWait.
+func TestPipeCloseDoesNotWaitForAStuckClient(t *testing.T) {
+	tr, path := listenTestPipe(t)
+	dialTestPipe(t, path)
+	srvConn := acceptWithin(t, tr.Listener)
+
+	if _, err := srvConn.Write([]byte("unread\n")); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	srvConn.Close()
+	if took := time.Since(start); took > closeFlushWait+time.Second {
+		t.Fatalf("Close took %v with a client that does not read", took)
+	}
+}
