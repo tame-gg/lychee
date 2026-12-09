@@ -250,10 +250,11 @@ test.describe('the scheduled task', () => {
 
   test('is the text of platform.TaskXML in task_windows.go', () => {
     // Evaluates the Go function's return expression: raw strings joined with xmlEscape calls.
+    // A Windows checkout has CRLF line endings; Go drops carriage returns from raw strings too.
     const source = readFileSync(
       join(root, 'native', 'netd', 'internal', 'platform', 'task_windows.go'),
       'utf8'
-    )
+    ).replace(/\r\n/g, '\n')
     const body =
       /func TaskXML\(user, exe, control string\) string \{\n\treturn ([\s\S]*?)\n\}/.exec(
         source
