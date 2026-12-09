@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from '@playwright/test'
@@ -44,7 +45,11 @@ import {
   type TaskRun,
   type WindowsLauncherDeps
 } from '../src/main/network/merge/windowsInstall'
-import type { ProcessHandle } from '../src/main/network/merge/windowsPipe'
+import {
+  pipeServerIdentity,
+  windowsIdentity,
+  type ProcessHandle
+} from '../src/main/network/merge/windowsPipe'
 
 // Pure tests of the Windows helper install (L-7). They run on every OS against a fake Windows:
 // schtasks, PowerShell and UAC are an injected exec, and the files are hashes in a table. The
@@ -936,6 +941,23 @@ test.describe('the elevated step', () => {
       )
       expect(result.status, result.stderr).toBe(0)
       expect(result.stdout).toBe(canonicalTaskXml(text, LAYOUT.task))
+    }
+  })
+})
+
+test.describe('the pipe server check', () => {
+  test('reads the pid and user of a real pipe server through Windows', async () => {
+    test.skip(process.platform !== 'win32', 'calls kernel32 and advapi32')
+    // The same native calls verify makes on the helper's pipe, made on this process's own pipe:
+    // GetNamedPipeServerProcessId, OpenProcessToken and GetTokenInformation.
+    const path = `\\\\.\\pipe\\lychee-e2e-${process.pid}-${Date.now()}`
+    const server = createServer((socket) => socket.end())
+    await new Promise<void>((resolve) => server.listen(path, resolve))
+    try {
+      const identity = await windowsIdentity(process.env)
+      expect(await pipeServerIdentity(path)).toEqual({ pid: process.pid, sid: identity.sid })
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
     }
   })
 })

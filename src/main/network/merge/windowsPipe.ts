@@ -88,8 +88,11 @@ function load(): Promise<Native> {
       openProcessToken: advapi32.func(
         'int __stdcall OpenProcessToken(void *process, uint32_t access, _Out_ void **token)'
       ),
+      // `info` is a Buffer Windows fills in place. Marked _Out_, koffi would hand Windows a
+      // temporary sized for `void` (nothing) and copy it back, so the TOKEN_USER written into it
+      // overran the heap and killed the process.
       getTokenInformation: advapi32.func(
-        'int __stdcall GetTokenInformation(void *token, int kind, _Out_ void *info, uint32_t size, _Out_ uint32_t *needed)'
+        'int __stdcall GetTokenInformation(void *token, int kind, void *info, uint32_t size, _Out_ uint32_t *needed)'
       ),
       convertSidToStringSid: advapi32.func(
         'int __stdcall ConvertSidToStringSidW(void *sid, _Out_ void **text)'
