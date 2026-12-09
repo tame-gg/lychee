@@ -638,7 +638,11 @@ export class NativeLauncher implements Launcher {
       if (fallback !== this.env.helperVersion) {
         return failed(
           'out_of_date',
-          helperOutOfDateMessage(installed, this.env.helperVersion, 'installed')
+          helperOutOfDateMessage(
+            installed,
+            this.env.helperVersion,
+            binary === bundled ? 'bundled' : 'installed'
+          )
         )
       }
       this.log(`${binary} is version ${installed}; using the packaged copy ${bundled}`)
@@ -716,12 +720,19 @@ export class NativeLauncher implements Launcher {
   private async installDarwin(): Promise<InstallResult> {
     const location = helperLocation(this.env)
     if ('kind' in location) return location
+    const bundled = location.bundled ?? location.binary
+    // A package carries the helper it was built with (scripts/check-netd-package.mjs), but a
+    // development build carries build/netd's, which `npm run dev` does not rebuild, so it can be
+    // older than the source Lychee was built from. Installing it would take the password for a
+    // copy the next launch refuses as out of date. A helper that cannot be run here is installed
+    // as before, and the launch checks the installed copy.
+    const found = await this.reportedVersion(bundled)
+    if (found !== null && found !== this.env.helperVersion) {
+      return failed('unavailable', helperOutOfDateMessage(found, this.env.helperVersion, 'bundled'))
+    }
     let script: string
     try {
-      script = macSetupShellScript({
-        user: userInfo().username,
-        bundled: location.bundled ?? location.binary
-      })
+      script = macSetupShellScript({ user: userInfo().username, bundled })
     } catch (error) {
       return failed('unavailable', `cannot set up the network helper: ${describe(error)}`)
     }

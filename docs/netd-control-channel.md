@@ -426,7 +426,11 @@ rule on every path, capabilities, `pkexec` and `sudo` alike.
 (`osascript … with administrator privileges`; the script is built by
 `src/main/network/merge/macInstall.ts`). The prompt appears only when the user asks for it: by
 switching Combine connections on while the helper is missing or out of date, or with Set up network
-helper or Update network helper. It runs one `/bin/sh` script, which stops at the first failure:
+helper or Update network helper. Before it, the unprivileged client runs `lychee-netd version` on the
+helper Lychee carries and, when that reports another version than the one this Lychee was built with
+(a development build's `build/netd` copy can be older than its source), fails the setup without a
+prompt; a helper it cannot run is set up as before, and the launch then checks the installed copy.
+The prompt runs one `/bin/sh` script, which stops at the first failure:
 
 1. `/Library` and `/Library/PrivilegedHelperTools` MUST be real directories owned by root with no
    group or world write bit. `/Library/PrivilegedHelperTools` is created `0755` when it is missing;
