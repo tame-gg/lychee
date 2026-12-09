@@ -189,11 +189,13 @@ export function layoutTaskXml(layout: WindowsHelperLayout, sid: string): string 
 }
 
 // Task Scheduler keeps the parsed definition, not the text it was given, so an export is never the
-// same bytes: it adds the task's URI, indents every element on its own line and may write out
-// settings at their default values. Both sides are therefore reduced to one line per value
+// same bytes: it adds the task's URI, indents every element on its own line, writes some settings
+// out at their default values and leaves others out because they are at it (on windows-latest:
+// AllowHardTerminate, AllowStartOnDemand and Enabled, all true), and writes an empty <Triggers />.
+// Both sides are therefore reduced to one line per value
 // ("Task/Principals/Principal/RunLevel=HighestAvailable", attributes as "path@name=value"), minus
-// what the scheduler adds itself, and the sorted lists must be equal. Any other element, a trigger
-// or a second action included, is a difference. The root's attributes (the schema version) are
+// those lines, and the sorted lists must be equal. Any other element, a trigger inside <Triggers>
+// or a second action included, is a difference, and so is any of those settings at another value. The root's attributes (the schema version) are
 // left out. The elevated install applies the same rule in PowerShell (see canonicalTaskScript).
 export function taskSchedulerAdditions(task: string): { lines: string[]; prefixes: string[] } {
   return {
@@ -211,7 +213,11 @@ export function taskSchedulerAdditions(task: string): { lines: string[]; prefixe
       'Task/Settings/WakeToRun=false',
       'Task/Settings/Priority=7',
       'Task/Settings/DisallowStartOnRemoteAppSession=false',
-      'Task/Settings/UseUnifiedSchedulingEngine=false'
+      'Task/Settings/UseUnifiedSchedulingEngine=false',
+      'Task/Settings/AllowHardTerminate=true',
+      'Task/Settings/AllowStartOnDemand=true',
+      'Task/Settings/Enabled=true',
+      'Task/Triggers='
     ],
     prefixes: ['Task/RegistrationInfo/Date=', 'Task/RegistrationInfo/Author=']
   }
@@ -681,9 +687,16 @@ export function windowsInstallScript(options: WindowsInstallScriptOptions): stri
     // 5. The task, then 6. the task as Windows registered it.
     '  Register-ScheduledTask -TaskPath $taskPath -TaskName $taskName -Xml $xml -Force | Out-Null',
     '  $registered = Export-ScheduledTask -TaskPath $taskPath -TaskName $taskName',
-    '  if (-not [string]::Equals((Canon $registered), (Canon $xml), [StringComparison]::Ordinal)) {',
+    '  $got = Canon $registered',
+    '  $want = Canon $xml',
+    '  if (-not [string]::Equals($got, $want, [StringComparison]::Ordinal)) {',
+    // Which values differ, as windowsTaskXmlProblem says them, so a Windows that stores a task
+    // differently can be told apart from a task someone changed.
+    '    [string[]]$gotLines = $got -split "`n"',
+    '    [string[]]$wantLines = $want -split "`n"',
+    "    $differences = @($gotLines | Where-Object { $wantLines -cnotcontains $_ } | ForEach-Object { 'has ' + $_ }) + @($wantLines | Where-Object { $gotLines -cnotcontains $_ } | ForEach-Object { 'lacks ' + $_ })",
     '    Unregister-ScheduledTask -TaskPath $taskPath -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue',
-    "    Fail 15 'Windows registered a different scheduled task than the one Lychee asked for'",
+    "    Fail 15 ('Windows registered a different scheduled task than the one Lychee asked for: ' + ($differences -join ', '))",
     '  }',
     '  $state.code = 0',
     ...elevatedEpilogue()
@@ -1561,6 +1574,5 @@ export class WindowsLauncher implements PlatformLauncher {
   }
 }
 
-// The launcher a Windows NativeLauncher takes as `windows`. Shipped builds do not use it yet: the
-// gate in elevate.ts stays until the Windows 11 checklist has passed on real hardware.
+// The launcher a Windows NativeLauncher takes as `windows` (src/main/ipc/handlers.ts).
 export const windowsLauncher: PlatformLauncher = new WindowsLauncher()

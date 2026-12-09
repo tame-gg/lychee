@@ -49,7 +49,11 @@ $script:session = $null
 function Pass($m) { Write-Host "PASS  $m" }
 function Fail($m) { Write-Host "FAIL  $m"; $script:fails++ }
 function Skip($m) { Write-Host "SKIP  $m" }
-function Http { try { (Invoke-WebRequest https://example.com -UseBasicParsing -TimeoutSec 10).StatusCode } catch { 0 } }
+$script:httpError = ''
+function Http {
+    try { (Invoke-WebRequest https://example.com -UseBasicParsing -TimeoutSec 10).StatusCode }
+    catch { $script:httpError = $_.Exception.Message; 0 }
+}
 function Captured {
     @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/1', '128.0.0.0/1' -ErrorAction SilentlyContinue).Count
 }
@@ -164,7 +168,15 @@ function Run {
     }
     if (TunAdapter) { Pass 'the lychee-netd adapter exists' } else { Fail 'no lychee-netd adapter' }
     if ((Captured) -eq 2) { Pass 'capture routes 0.0.0.0/1 and 128.0.0.0/1 are present' } else { Fail "capture routes: $(Captured), want 2" }
-    if ((Http) -eq 200) { Pass 'HTTPS works through lychee-netd' } else { Fail 'HTTPS through lychee-netd failed' }
+    # A new adapter takes a few seconds to come up, and the helper checks each uplink's internet first.
+    if (WaitUntil 30 { (Http) -eq 200 }) {
+        Pass 'HTTPS works through lychee-netd'
+    } else {
+        Fail "HTTPS through lychee-netd failed: $script:httpError"
+        Summary | ForEach-Object { Write-Host "   $_" }
+        Get-NetIPInterface -InterfaceAlias 'lychee-netd' -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String | Write-Host
+        Resolve-DnsName example.com -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String | Write-Host
+    }
 
     if ($TwoNics) {
         Write-Host '== two uplinks: 20 parallel downloads through the TUN'

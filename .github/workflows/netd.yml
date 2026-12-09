@@ -90,10 +90,16 @@ jobs:
       - name: Build
         run: npm run build
 
-      # Both architectures, as a release builds them. beforePack builds each one's helper and afterPack
-      # checks it (scripts/check-netd-package.mjs); signing then covers it through mac.binaries.
+      # Both architectures, one electron-builder run each, as release.yml builds them. beforePack
+      # builds each one's helper and afterPack checks it (scripts/check-netd-package.mjs); signing
+      # then covers it through mac.binaries. electron-builder skips signing on pull requests unless
+      # told otherwise; the identity is ad-hoc ('-'), so no secret is involved.
       - name: Package
-        run: npx electron-builder --mac dir --x64 --arm64 --publish never
+        env:
+          CSC_FOR_PULL_REQUEST: 'true'
+        run: |
+          npx electron-builder --mac dir --x64 --publish never
+          npx electron-builder --mac dir --arm64 --publish never
 
       # The helper sits in Contents/Resources, where `codesign --verify --deep` on the app checks
       # only that its bytes are unchanged, so an unsigned helper, or one built for the other

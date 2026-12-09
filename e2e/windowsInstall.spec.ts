@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from '@playwright/test'
@@ -44,7 +45,11 @@ import {
   type TaskRun,
   type WindowsLauncherDeps
 } from '../src/main/network/merge/windowsInstall'
-import type { ProcessHandle } from '../src/main/network/merge/windowsPipe'
+import {
+  pipeServerIdentity,
+  windowsIdentity,
+  type ProcessHandle
+} from '../src/main/network/merge/windowsPipe'
 
 // Pure tests of the Windows helper install (L-7). They run on every OS against a fake Windows:
 // schtasks, PowerShell and UAC are an injected exec, and the files are hashes in a table. The
@@ -250,10 +255,11 @@ test.describe('the scheduled task', () => {
 
   test('is the text of platform.TaskXML in task_windows.go', () => {
     // Evaluates the Go function's return expression: raw strings joined with xmlEscape calls.
+    // A Windows checkout has CRLF line endings; Go drops carriage returns from raw strings too.
     const source = readFileSync(
       join(root, 'native', 'netd', 'internal', 'platform', 'task_windows.go'),
       'utf8'
-    )
+    ).replace(/\r\n/g, '\n')
     const body =
       /func TaskXML\(user, exe, control string\) string \{\n\treturn ([\s\S]*?)\n\}/.exec(
         source
@@ -313,6 +319,29 @@ test.describe('the scheduled task', () => {
     )
   })
 
+  test('the export windows-latest writes is still the same task', () => {
+    // Seen on windows-latest: an empty <Triggers />, and the settings left at their default left out.
+    const xml = windowsTaskXml(SID, LAYOUT.exe, LAYOUT.control)
+    const back = exported(xml, LAYOUT.task)
+      .replace('<Principals>', '<Triggers /><Principals>')
+      .replace(/<(AllowHardTerminate|AllowStartOnDemand|Enabled)>true<\/\1>/g, '')
+    expect(back).not.toContain('AllowStartOnDemand')
+    expect(windowsTaskXmlProblem(back, xml, LAYOUT.task)).toBeNull()
+    for (const setting of ['AllowHardTerminate', 'AllowStartOnDemand', 'Enabled']) {
+      const off = xml.replace(`<${setting}>true</${setting}>`, `<${setting}>false</${setting}>`)
+      expect(windowsTaskXmlProblem(off, xml, LAYOUT.task)).toContain(
+        `has Task/Settings/${setting}=false`
+      )
+    }
+    const triggered = back.replace(
+      '<Triggers />',
+      '<Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>'
+    )
+    expect(windowsTaskXmlProblem(triggered, xml, LAYOUT.task)).toContain(
+      'has Task/Triggers/LogonTrigger/Enabled=true'
+    )
+  })
+
   test('anything else in the registered task is a difference', () => {
     const xml = windowsTaskXml(SID, LAYOUT.exe, LAYOUT.control)
     const back = exported(xml, LAYOUT.task)
@@ -331,7 +360,10 @@ test.describe('the scheduled task', () => {
       [`<UserId>${SID}</UserId>`, `<UserId>${OTHER_SID}</UserId>`],
       ['<Hidden>false</Hidden>', '<Hidden>true</Hidden>'],
       [`<URI>${LAYOUT.task}</URI>`, '<URI>\\other</URI>'],
-      ['<AllowStartOnDemand>true</AllowStartOnDemand>', '']
+      [
+        '<AllowStartOnDemand>true</AllowStartOnDemand>',
+        '<AllowStartOnDemand>false</AllowStartOnDemand>'
+      ]
     ]
     for (const [from, to] of changed) {
       expect(back).toContain(from)
@@ -344,7 +376,11 @@ test.describe('the scheduled task', () => {
       windowsTaskXmlProblem(back.replace(/<Hidden>false<\/Hidden>/, '$&$&'), xml, LAYOUT.task)
     ).toBeNull()
     expect(
-      windowsTaskXmlProblem(back.replace(/<Enabled>true<\/Enabled>/, '$&$&'), xml, LAYOUT.task)
+      windowsTaskXmlProblem(
+        back.replace(/<ExecutionTimeLimit>PT0S<\/ExecutionTimeLimit>/, '$&$&'),
+        xml,
+        LAYOUT.task
+      )
     ).toMatch(/repeats a value/)
   })
 })
@@ -905,6 +941,23 @@ test.describe('the elevated step', () => {
       )
       expect(result.status, result.stderr).toBe(0)
       expect(result.stdout).toBe(canonicalTaskXml(text, LAYOUT.task))
+    }
+  })
+})
+
+test.describe('the pipe server check', () => {
+  test('reads the pid and user of a real pipe server through Windows', async () => {
+    test.skip(process.platform !== 'win32', 'calls kernel32 and advapi32')
+    // The same native calls verify makes on the helper's pipe, made on this process's own pipe:
+    // GetNamedPipeServerProcessId, OpenProcessToken and GetTokenInformation.
+    const path = `\\\\.\\pipe\\lychee-e2e-${process.pid}-${Date.now()}`
+    const server = createServer((socket) => socket.end())
+    await new Promise<void>((resolve) => server.listen(path, resolve))
+    try {
+      const identity = await windowsIdentity(process.env)
+      expect(await pipeServerIdentity(path)).toEqual({ pid: process.pid, sid: identity.sid })
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
     }
   })
 })
