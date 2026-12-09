@@ -443,11 +443,42 @@ func TestRootRequiresFixedPath(t *testing.T) {
 	}
 }
 
+// TestSelfCheckWhenRoot runs the real self-check as root. It must refuse a
+// helper binary that is not root-owned in directories only root can write,
+// and on Linux go on with a warning when pkexec started the helper. A test
+// binary built by a user is such a binary, so run it with sudo:
+//
+//	go test -c -o /tmp/control.test ./internal/control
+//	sudo /tmp/control.test -test.run TestSelfCheckWhenRoot -test.v
 func TestSelfCheckWhenRoot(t *testing.T) {
-	if runtime.GOOS != "darwin" && !(runtime.GOOS == "linux" && os.Geteuid() == 0) {
-		t.Skip("self-check applies to macOS and to Linux running as root")
+	if os.Geteuid() != 0 {
+		t.Skip("the self-check runs only as root: build the test binary as a user and run it with sudo")
 	}
-	t.Skip("covered by the privileged smoke scripts")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if platform.SelfCheck(exe) == nil {
+		t.Skipf("%s is root-owned in directories only root can write, so the self-check rightly accepts it", exe)
+	}
+
+	// Whatever started the test, the first check is the one sudo gets.
+	t.Setenv("PKEXEC_UID", "")
+	os.Unsetenv("PKEXEC_UID")
+	var out strings.Builder
+	code, err := SelfCheck(&out)
+	if code != ExitRefused || err == nil || !strings.Contains(err.Error(), "self-check failed") {
+		t.Fatalf("root self-check of %s = %d, %v; want exit %d and \"self-check failed\"", exe, code, err, ExitRefused)
+	}
+	if runtime.GOOS != "linux" {
+		return
+	}
+	t.Setenv("PKEXEC_UID", "1000")
+	out.Reset()
+	code, err = SelfCheck(&out)
+	if code != ExitOK || err != nil || !strings.Contains(out.String(), "continuing because the helper was started with pkexec") {
+		t.Fatalf("root self-check under pkexec = %d, %v, stderr %q; want exit 0 and the pkexec warning", code, err, out.String())
+	}
 }
 
 func TestRefusesNetMergeLock(t *testing.T) {
