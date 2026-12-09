@@ -4,40 +4,58 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-// The network helper's version: a hash of everything that decides what lychee-netd's binary is,
+// The network helper's version: a hash of the files that decide what lychee-netd's binary is,
 // rendered as netd-<12 hex digits>. build-netd.mjs stamps it into the helper, and
 // electron.vite.config.ts builds it into Lychee as the only helper version Lychee runs. Two builds
 // of the same helper source get the same version, and any change to that source gives a new one,
 // so a Lychee release that leaves the helper alone keeps the installed helper, and a Mac asks for
 // an administrator password only when an update really changes it.
 //
-// The hash covers these files, by their path from the repository root:
+// A file the hash left out could change the helper without changing its version, and a Mac would
+// keep its old root-owned helper without a prompt; a file hashed needlessly costs at most one
+// prompt too many. So the hash takes every file of native/netd that go build may read, in any
+// directory (an import can name any package directory, even one that go's ./... skips, such as
+// testdata or a name starting with . or _), and refuses a tree it cannot cover that way:
 // - native/netd/go.mod and go.sum, which name the linked modules and the pinned Go release;
-// - every .go file that go build compiles into the helper, under native/netd/cmd and
-//   native/netd/internal: not _test.go files, testdata, or names starting with . or _, all of
-//   which go leaves out of a build. native/netd/scripts holds test tools that the helper does not
-//   link, and is left out too;
-// - this file, which holds the go build arguments (netdBuildArgs), and netd-toolchain.mjs, which
-//   sets the rest of the build's environment, so a change in how the helper is built changes the
-//   version as well. Hashing the files themselves, rather than a constant, keeps the version a
-//   function of the tree alone, so netdVersionAt() gives an older commit the version that commit's
-//   own build stamped.
+// - every file of a kind go build takes as source (.go, assembly, .syso, and the C-family files of
+//   cgo), except _test.go files and file names starting with . or _, which go build skips in
+//   every package. native/netd/scripts is left out: it holds test tools, each a main package,
+//   which no package can import;
+// - this file, which holds the go build arguments and environment (netdBuildArgs, netdBuildEnv),
+//   and netd-toolchain.mjs, which pins the Go release and turns cgo off, so a change in how the
+//   helper is built changes the version as well. Hashing the files themselves, rather than a
+//   constant, keeps the version a function of the tree alone, so netdVersionAt() gives an older
+//   commit the version that commit's own build stamped.
+// It throws for what it cannot cover: a //go:embed directive (the embedded files may be of any
+// kind), native/netd/vendor, and a symbolic link or submodule.
+//
+// Until this file existed, build-netd.mjs stamped Lychee's own version, package.json's, into the
+// helper: v0.1.3, the first release with the helper, ships one that reports 0.1.3. The version of
+// a tree without this file is that one, which no hash equals.
 //
 // Line endings: the repository has no .gitattributes, so a Windows checkout with core.autocrlf
-// has CRLF where git stores LF. Go reads both the same way, so every CRLF is hashed as LF, and
-// every checkout of one commit gets one version.
+// has CRLF where git stores LF. Go compiles both alike, so every CRLF in a text file is hashed as
+// LF, and every checkout of one commit gets one version. The two binaries still differ in their Go
+// build ID, which hashes the source files' bytes. Only Windows compares an installed helper's
+// bytes with those of the helper Lychee carries, and docs/netd-control-channel.md (10.6) says what
+// that means there.
 //
 //   node scripts/netd-version.mjs      prints the version of the helper in this working tree
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const NETD = 'native/netd'
-const BUILD_SCRIPTS = ['scripts/netd-toolchain.mjs', 'scripts/netd-version.mjs']
+const SELF = 'scripts/netd-version.mjs'
+const BUILD_SCRIPTS = ['scripts/netd-toolchain.mjs', SELF]
 const MODULE_FILES = [`${NETD}/go.mod`, `${NETD}/go.sum`]
-const SOURCE_DIRS = [`${NETD}/cmd`, `${NETD}/internal`]
-// Other files go build compiles or links when they sit in a package directory. The helper has
-// none; hashing only .go files is right until one appears, and then this file must change.
-const OTHER_BUILD_INPUT = /\.(?:s|S|sx|syso)$/
-const EMBED = /^\/\/go:embed\s/m
+const TOOLS = `${NETD}/scripts/`
+const VENDOR = `${NETD}/vendor/`
+// The kinds of file go/build takes as a package's source.
+const SOURCE = /\.(?:go|s|S|sx|syso|c|cc|cxx|cpp|m|h|hh|hpp|hxx|f|F|for|f90|swig|swigcxx)$/
+// Object files, hashed as they are; every other source is text.
+const OBJECT = /\.syso$/
+// The directive at the start of a line after any indentation, where go/build finds it: gofmt
+// indents one inside a var ( ... ) block.
+const EMBED = /^[ \t]*\/\/go:embed\s/m
 
 export const NETD_VERSION_PATTERN = /^netd-[0-9a-f]{12}$/
 
@@ -61,19 +79,41 @@ export function netdBuildArgs(goos, output, version) {
   ]
 }
 
-// Which of the repository's files the version covers. Throws for a file the helper's build would
-// use that the hash does not cover.
-function covered(path) {
-  if (BUILD_SCRIPTS.includes(path) || MODULE_FILES.includes(path)) return true
-  if (!SOURCE_DIRS.some((dir) => path.startsWith(`${dir}/`))) return false
-  const parts = path.slice(NETD.length + 1).split('/')
-  if (parts.some((part) => part === 'testdata' || /^[._]/.test(part))) return false
-  if (OTHER_BUILD_INPUT.test(path)) {
+// The variables `go build` runs with for one helper, on top of netd-toolchain.mjs's goEnv(): the
+// target, and Go's default for every other variable that changes what go build makes, whatever
+// the environment of the machine building it says, so the binary depends only on what the
+// version covers. GOWORK=off keeps a go.work file in or above native/netd out of the build.
+export function netdBuildEnv(goos, goarch) {
+  return {
+    GOOS: goos,
+    GOARCH: goarch,
+    GOFLAGS: '',
+    GOWORK: 'off',
+    GOEXPERIMENT: '',
+    GOAMD64: 'v1',
+    GOARM64: 'v8.0',
+    GOFIPS140: 'off'
+  }
+}
+
+// Whether the version covers the repository file at `path`, whose `kind` is 'file' for a regular
+// file. Throws for a part of native/netd that go build may read but the hash cannot cover.
+function covered(path, kind) {
+  if (BUILD_SCRIPTS.includes(path)) return true
+  if (!path.startsWith(`${NETD}/`) || path.startsWith(TOOLS)) return false
+  if (path.startsWith(VENDOR)) {
     throw new Error(
-      `${path} is built into lychee-netd, but scripts/netd-version.mjs hashes only .go files`
+      `${VENDOR} would build lychee-netd, but scripts/netd-version.mjs does not hash it`
     )
   }
-  return path.endsWith('.go') && !path.endsWith('_test.go')
+  if (kind !== 'file') {
+    throw new Error(
+      `${path} is a symbolic link or submodule, which scripts/netd-version.mjs does not follow`
+    )
+  }
+  if (MODULE_FILES.includes(path)) return true
+  const name = path.slice(path.lastIndexOf('/') + 1)
+  return SOURCE.test(name) && !/^[._]/.test(name) && !name.endsWith('_test.go')
 }
 
 function withLf(content) {
@@ -85,22 +125,39 @@ export function netdVersionOf(files) {
   const hash = createHash('sha256')
   const sorted = [...files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
   for (const { path, content } of sorted) {
-    const text = withLf(content)
-    if (path.endsWith('.go') && EMBED.test(text.toString('latin1'))) {
+    const bytes = OBJECT.test(path) ? content : withLf(content)
+    if (path.endsWith('.go') && EMBED.test(bytes.toString('latin1'))) {
       throw new Error(`${path} embeds files, which scripts/netd-version.mjs does not hash`)
     }
-    hash.update(`${path}\0${text.length}\0`)
-    hash.update(text)
+    hash.update(`${path}\0${bytes.length}\0`)
+    hash.update(bytes)
   }
   return `netd-${hash.digest('hex').slice(0, 12)}`
 }
 
-function filesUnder(root, dir) {
+// The version of a tree, from its entries, each { path, kind }: package.json and everything under
+// native/netd and scripts. `read` returns the contents of the entries it is given, in order.
+function versionOfTree(entries, read) {
+  const byPath = new Map(entries.map((entry) => [entry.path, entry]))
+  if (!byPath.has(MODULE_FILES[0])) return null
+  if (!byPath.has(SELF)) {
+    const manifest = byPath.get('package.json')
+    if (!manifest) throw new Error(`the tree has ${NETD} but neither ${SELF} nor package.json`)
+    return String(JSON.parse(read([manifest])[0].toString('utf8')).version)
+  }
+  const files = entries.filter((entry) => covered(entry.path, entry.kind))
+  const contents = read(files)
+  return netdVersionOf(
+    files.map((entry, index) => ({ path: entry.path, content: contents[index] }))
+  )
+}
+
+function entriesUnder(root, dir) {
   const found = []
   for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
     const path = `${dir}/${entry.name}`
-    if (entry.isDirectory()) found.push(...filesUnder(root, path))
-    else if (entry.isFile()) found.push(path)
+    if (entry.isDirectory()) found.push(...entriesUnder(root, path))
+    else found.push({ path, kind: entry.isFile() ? 'file' : 'other' })
   }
   return found
 }
@@ -108,14 +165,13 @@ function filesUnder(root, dir) {
 // The version of the helper in the working tree at `root`, which is what build-netd.mjs builds,
 // or null when that tree has no native/netd/go.mod.
 export function netdVersion(root = ROOT) {
-  if (!existsSync(join(root, MODULE_FILES[0]))) return null
-  const paths = [
-    ...[...BUILD_SCRIPTS, ...MODULE_FILES].filter((path) => existsSync(join(root, path))),
-    ...SOURCE_DIRS.flatMap((dir) => (existsSync(join(root, dir)) ? filesUnder(root, dir) : []))
+  const entries = [
+    ...['package.json', ...BUILD_SCRIPTS]
+      .filter((path) => existsSync(join(root, path)))
+      .map((path) => ({ path, kind: 'file' })),
+    ...(existsSync(join(root, NETD)) ? entriesUnder(root, NETD) : [])
   ]
-  return netdVersionOf(
-    paths.filter(covered).map((path) => ({ path, content: readFileSync(join(root, path)) }))
-  )
+  return versionOfTree(entries, (files) => files.map((file) => readFileSync(join(root, file.path))))
 }
 
 // The version of the helper in `revision` of the git repository at `cwd`, read through git, or
@@ -124,19 +180,28 @@ export function netdVersionAt(revision, cwd = ROOT) {
   const git = (args, input) =>
     execFileSync('git', args, { cwd, input, maxBuffer: 256 * 1024 * 1024, stdio: 'pipe' })
   const commit = `${revision}^{commit}`
-  const listing = git(['ls-tree', '-r', '-z', '--full-tree', commit, '--', NETD, 'scripts'])
-  const blobs = []
+  const listing = git([
+    'ls-tree',
+    '-r',
+    '-z',
+    '--full-tree',
+    commit,
+    '--',
+    'package.json',
+    NETD,
+    'scripts'
+  ])
+  const entries = []
   for (const line of listing.toString('utf8').split('\0')) {
-    const match = /^\d+ (\w+) ([0-9a-f]+)\t(.+)$/s.exec(line)
-    if (match && match[1] === 'blob' && covered(match[3])) {
-      blobs.push({ path: match[3], object: match[2] })
-    }
+    const match = /^(\d+) \w+ ([0-9a-f]+)\t(.+)$/s.exec(line)
+    if (!match) continue
+    // A symbolic link is a blob of mode 120000, and a submodule a commit of mode 160000.
+    const kind = match[1] === '100644' || match[1] === '100755' ? 'file' : 'other'
+    entries.push({ path: match[3], object: match[2], kind })
   }
-  if (!blobs.some((blob) => blob.path === MODULE_FILES[0])) return null
-  const contents = readBatch(
-    git(['cat-file', '--batch'], blobs.map((b) => b.object).join('\n') + '\n')
+  return versionOfTree(entries, (files) =>
+    readBatch(git(['cat-file', '--batch'], files.map((file) => file.object).join('\n') + '\n'))
   )
-  return netdVersionOf(blobs.map((blob, index) => ({ path: blob.path, content: contents[index] })))
 }
 
 // Splits `git cat-file --batch` output, "<object> <type> <size>\n<content>\n" for each object.
