@@ -92,8 +92,11 @@ jobs:
 
       # Both architectures, one electron-builder run each, as release.yml builds them. beforePack
       # builds each one's helper and afterPack checks it (scripts/check-netd-package.mjs); signing
-      # then covers it through mac.binaries. Packed in one run, the x64 helper was left unsigned.
+      # then covers it through mac.binaries. electron-builder skips signing on pull requests unless
+      # told otherwise; the identity is ad-hoc ('-'), so no secret is involved.
       - name: Package
+        env:
+          CSC_FOR_PULL_REQUEST: 'true'
         run: |
           npx electron-builder --mac dir --x64 --publish never
           npx electron-builder --mac dir --arm64 --publish never
