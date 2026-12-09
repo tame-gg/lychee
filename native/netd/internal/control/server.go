@@ -276,7 +276,11 @@ func (s *Server) handleConn(nc net.Conn) {
 
 	peer, err := s.cfg.PeerCheck(nc)
 	if err != nil {
-		s.logf("info", "peer rejected: %v", err)
+		// As in acceptLoop: this goroutine must not touch the session, so
+		// it writes the line to stderr and runLoop passes it on through Log.
+		line := sprintfLine("peer rejected: %v", err)
+		io.WriteString(s.cfg.Stderr, line+"\n")
+		s.Log("info", line)
 		nc.Close()
 		return
 	}
