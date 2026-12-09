@@ -681,9 +681,16 @@ export function windowsInstallScript(options: WindowsInstallScriptOptions): stri
     // 5. The task, then 6. the task as Windows registered it.
     '  Register-ScheduledTask -TaskPath $taskPath -TaskName $taskName -Xml $xml -Force | Out-Null',
     '  $registered = Export-ScheduledTask -TaskPath $taskPath -TaskName $taskName',
-    '  if (-not [string]::Equals((Canon $registered), (Canon $xml), [StringComparison]::Ordinal)) {',
+    '  $got = Canon $registered',
+    '  $want = Canon $xml',
+    '  if (-not [string]::Equals($got, $want, [StringComparison]::Ordinal)) {',
+    // Which values differ, as windowsTaskXmlProblem says them, so a Windows that stores a task
+    // differently can be told apart from a task someone changed.
+    '    [string[]]$gotLines = $got -split "`n"',
+    '    [string[]]$wantLines = $want -split "`n"',
+    "    $differences = @($gotLines | Where-Object { $wantLines -cnotcontains $_ } | ForEach-Object { 'has ' + $_ }) + @($wantLines | Where-Object { $gotLines -cnotcontains $_ } | ForEach-Object { 'lacks ' + $_ })",
     '    Unregister-ScheduledTask -TaskPath $taskPath -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue',
-    "    Fail 15 'Windows registered a different scheduled task than the one Lychee asked for'",
+    "    Fail 15 ('Windows registered a different scheduled task than the one Lychee asked for: ' + ($differences -join ', '))",
     '  }',
     '  $state.code = 0',
     ...elevatedEpilogue()
