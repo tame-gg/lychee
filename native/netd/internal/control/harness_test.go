@@ -3,10 +3,13 @@ package control
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -84,16 +87,18 @@ func (h *harness) dial() *client {
 	return &client{t: h.t, conn: conn, r: bufio.NewReader(conn)}
 }
 
-func (c *client) send(v any) {
+func (c *client) frame(v any) []byte {
 	c.t.Helper()
 	b, err := json.Marshal(v)
 	if err != nil {
 		c.t.Fatal(err)
 	}
-	b = append(b, '\n')
-	if _, err := c.conn.Write(b); err != nil {
-		c.t.Fatal(err)
-	}
+	return append(b, '\n')
+}
+
+func (c *client) send(v any) {
+	c.t.Helper()
+	c.sendRaw(c.frame(v))
 }
 
 func (c *client) sendRaw(b []byte) {
@@ -101,6 +106,33 @@ func (c *client) sendRaw(b []byte) {
 	if _, err := c.conn.Write(b); err != nil {
 		c.t.Fatal(err)
 	}
+}
+
+// sendMayClose writes b to a server that is allowed to close the connection
+// before the write completes, for example after refusing the peer or after
+// reading past the frame limit. A broken pipe or a reset is then expected and
+// the test judges the server by what it sent back, not by the write.
+func (c *client) sendMayClose(b []byte) {
+	c.t.Helper()
+	if _, err := c.conn.Write(b); err != nil && !closedByPeer(err) {
+		c.t.Fatal(err)
+	}
+}
+
+// closedByPeer reports whether a write failed because the other end had
+// closed the connection. The messages cover errors that do not unwrap to
+// EPIPE or ECONNRESET, such as WSAECONNRESET ("forcibly closed") on Windows.
+func closedByPeer(err error) bool {
+	if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	msg := err.Error()
+	for _, s := range []string{"broken pipe", "connection reset", "forcibly closed"} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *client) readFrame() (map[string]any, bool) {

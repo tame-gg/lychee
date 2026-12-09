@@ -146,20 +146,28 @@ function WeightCell({
 export function MergeNetworkRow({
   row,
   visual,
+  live,
   lycheeBytesPerSec,
+  showLycheeShare,
   onSwitch,
   onExcludeWhenLimited,
   onWeight
 }: {
   row: MergeRowModel
   visual: NetworkVisual
+  /** A helper is in session and its numbers are current. Without one the row keeps its place
+   * (and its weight) but shows nothing live. */
+  live: boolean
   lycheeBytesPerSec: number
+  /** "Lychee X of Y". Left out where Lychee's own downloads can't be kept out of combining, which
+   * makes that share approximate. */
+  showLycheeShare: boolean
   onSwitch: (enabled: boolean) => void
   onExcludeWhenLimited: (on: boolean) => void
   onWeight: (weight: number | 'auto') => void
 }): React.JSX.Element {
   const formatSpeed = useFormatSpeed()
-  const adapter = row.adapter
+  const adapter = live ? row.adapter : null
   const used = !row.excluded
   const relaying = used && (adapter?.relayed_in_bps ?? 0) + (adapter?.relayed_out_bps ?? 0) > 0
   const down = used && adapter?.state === 'down' && adapter.state6 !== 'up'
@@ -277,7 +285,7 @@ export function MergeNetworkRow({
           <span aria-hidden>↑ </span>
           {adapter ? formatSpeed(adapter.link_out_bps) : '—'}
         </div>
-        {adapter && (
+        {adapter && showLycheeShare && (
           <div className="font-medium text-muted-foreground">
             Lychee {formatSpeed(Math.min(lycheeBytesPerSec, adapter.link_in_bps))} of{' '}
             {formatSpeed(adapter.link_in_bps)}

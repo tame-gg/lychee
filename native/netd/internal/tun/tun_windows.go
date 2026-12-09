@@ -273,36 +273,19 @@ func syncStrongHost(stop chan struct{}) []string {
 	if strongHost.stop != stop {
 		return nil
 	}
-	var idx []string
+	var idx []int
 	for _, n := range found {
 		if !strongHost.checked[n.Index] {
 			strongHost.checked[n.Index] = true
-			idx = append(idx, strconv.Itoa(n.Index))
+			idx = append(idx, n.Index)
 		}
 	}
 	if len(idx) == 0 {
 		return nil
 	}
 
-	powershell, err := systemTool(`WindowsPowerShell\v1.0\powershell.exe`)
-	if err != nil {
-		return []string{fmt.Sprintf("warning: could not check the adapters' weak host setting: %v", err)}
-	}
-	cmd := exec.Command(powershell, "-NoProfile", "-NonInteractive", "-Command",
-		"Get-NetIPInterface -InterfaceIndex "+strings.Join(idx, ",")+" -ErrorAction SilentlyContinue | "+
-			"Where-Object { $_.WeakHostSend -eq 'Enabled' -or $_.Forwarding -eq 'Enabled' } | "+
-			"ForEach-Object { '{0} {1} {2} {3}' -f $_.AddressFamily, $_.InterfaceIndex, $_.WeakHostSend, $_.Forwarding }")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	out, err := cmd.Output()
-	if err != nil {
-		return []string{fmt.Sprintf("warning: could not check the adapters' weak host setting: %v", err)}
-	}
-	var notes []string
-	for _, psLine := range strings.Split(string(out), "\n") {
-		line, ok := weakHostRestoreLine(psLine)
-		if !ok {
-			continue
-		}
+	lines, notes := weakHostAdapters(idx)
+	for _, line := range lines {
 		f := strings.Fields(line)
 		if err := run("netsh", "interface", f[0], "set", "interface", "interface="+f[1],
 			"weakhostsend=disabled", "forwarding=disabled", "store=active"); err != nil {
@@ -319,6 +302,44 @@ func syncStrongHost(stop chan struct{}) []string {
 	return notes
 }
 
+var ipFamilies = []struct {
+	af   uint16
+	name string
+}{{windows.AF_INET, "IPv4"}, {windows.AF_INET6, "IPv6"}}
+
+// weakHostAdapters reads weak host send and forwarding for each adapter and address family from
+// the IP stack itself, and returns a restore line for each one where either is on. It runs no
+// PowerShell: the helper runs elevated with the user's environment, and Windows PowerShell would
+// load a module named for its cmdlet from the user's Documents folder first.
+func weakHostAdapters(idx []int) (lines, notes []string) {
+	enabled := func(on uint8) string {
+		if on != 0 {
+			return "Enabled"
+		}
+		return "Disabled"
+	}
+	for _, i := range idx {
+		for _, family := range ipFamilies {
+			row := windows.MibIpInterfaceRow{Family: family.af, InterfaceIndex: uint32(i)}
+			if err := windows.GetIpInterfaceEntry(&row); err != nil {
+				// The adapter has gone, or has no address of this family.
+				if !errors.Is(err, windows.ERROR_NOT_FOUND) && !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+					notes = append(notes, fmt.Sprintf("warning: could not check the weak host setting of adapter %d (%s): %v", i, family.name, err))
+				}
+				continue
+			}
+			if row.WeakHostSend == 0 && row.ForwardingEnabled == 0 {
+				continue
+			}
+			state := fmt.Sprintf("%s %d %s %s", family.name, i, enabled(row.WeakHostSend), enabled(row.ForwardingEnabled))
+			if line, ok := weakHostRestoreLine(state); ok {
+				lines = append(lines, line)
+			}
+		}
+	}
+	return lines, notes
+}
+
 func stopStrongHost() {
 	strongHost.mu.Lock()
 	defer strongHost.mu.Unlock()
@@ -331,15 +352,22 @@ func stopStrongHost() {
 	removeWeakHostFile()
 }
 
-func restoreStrongHost() {
-	putBack(readWeakHostFile())
+func restoreStrongHost() []string {
+	done := putBack(readWeakHostFile())
 	removeWeakHostFile()
+	return done
 }
 
-func putBack(lines []string) {
+// putBack restores the settings that the restore lines record, and returns
+// one line for each adapter it restored.
+func putBack(lines []string) []string {
+	var done []string
 	for _, l := range lines {
 		if f, ok := parseWeakHostLine(l); ok {
-			run("netsh", "interface", f[0], "set", "interface", "interface="+f[1], f[2], f[3], "store=active")
+			if run("netsh", "interface", f[0], "set", "interface", "interface="+f[1], f[2], f[3], "store=active") == nil {
+				done = append(done, fmt.Sprintf("restored %s %s on adapter %s (%s)", f[2], f[3], f[1], f[0]))
+			}
 		}
 	}
+	return done
 }

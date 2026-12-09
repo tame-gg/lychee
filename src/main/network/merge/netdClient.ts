@@ -67,6 +67,8 @@ interface Pending {
   resolve: (result: Record<string, unknown>) => void
   reject: (error: Error) => void
   timer: NodeJS.Timeout | null
+  // How long the helper has to answer, once the timer is armed.
+  budgetMs: number
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -199,7 +201,8 @@ export class NetdClient extends EventEmitter<NetdClientEvents> {
         args,
         resolve: resolve as (result: Record<string, unknown>) => void,
         reject,
-        timer: null
+        timer: null,
+        budgetMs: 0
       })
       this.pump()
     })
@@ -236,20 +239,34 @@ export class NetdClient extends EventEmitter<NetdClientEvents> {
         pending.args === undefined
           ? { id: pending.id, cmd: pending.cmd }
           : { id: pending.id, cmd: pending.cmd, args: pending.args }
+      // The helper runs requests one at a time and answers them in order (spec 4.3), so only the
+      // oldest unanswered one is being worked on. A request is timed from when it gets there:
+      // one queued behind a long `on` is not late while the `on` runs.
+      const head = this.inFlight.size === 0
       this.inFlight.set(pending.id, pending)
-      const timeout = LONG_COMMANDS.has(pending.cmd)
-        ? this.longCommandTimeoutMs
-        : this.commandTimeoutMs
-      pending.timer = setTimeout(
-        () =>
-          this.fail(
-            'timeout',
-            `the network helper did not answer ${pending.cmd} within ${timeout} ms`
-          ),
-        timeout
-      )
+      if (head) this.arm(pending)
       this.socket.write(JSON.stringify(frame) + '\n')
     }
+  }
+
+  private arm(pending: Pending): void {
+    // While the helper is starting by itself (autopause resuming, spec 10.1), it is busy in the
+    // same work as an `on`, and the request it holds back gets as long as an `on` would.
+    const long = LONG_COMMANDS.has(pending.cmd) || this.lastState?.state === 'starting'
+    const timeout = long ? this.longCommandTimeoutMs : this.commandTimeoutMs
+    pending.budgetMs = timeout
+    pending.timer = setTimeout(
+      () =>
+        this.fail(
+          'timeout',
+          `the network helper did not answer ${pending.cmd} within ${timeout} ms`
+        ),
+      timeout
+    )
+  }
+
+  private head(): Pending | undefined {
+    return this.inFlight.values().next().value
   }
 
   private onData(chunk: Buffer): void {
@@ -336,6 +353,7 @@ export class NetdClient extends EventEmitter<NetdClientEvents> {
         }
         const info = data as unknown as StateInfo
         this.lastState = info
+        if (info.state === 'starting') this.lengthenHead()
         this.emit('state', info)
         return
       }
@@ -360,8 +378,20 @@ export class NetdClient extends EventEmitter<NetdClientEvents> {
     if (!pending) return undefined
     this.inFlight.delete(id)
     if (pending.timer) clearTimeout(pending.timer)
+    // The helper has moved on to the next request in order, so its time starts now.
+    const next = this.head()
+    if (next && !next.timer) this.arm(next)
     queueMicrotask(() => this.pump())
     return pending
+  }
+
+  // The helper has started turning merging on by itself, so the request it holds back gets the
+  // time an `on` gets, from now.
+  private lengthenHead(): void {
+    const head = this.head()
+    if (!head?.timer || head.budgetMs >= this.longCommandTimeoutMs) return
+    clearTimeout(head.timer)
+    this.arm(head)
   }
 
   private fail(reason: CloseReason, detail: string): void {

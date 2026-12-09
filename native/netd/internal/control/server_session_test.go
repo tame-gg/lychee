@@ -2,6 +2,7 @@ package control
 
 import (
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 )
@@ -19,10 +20,7 @@ func TestHelloRequired(t *testing.T) {
 func TestHelloTimeout(t *testing.T) {
 	h := startHarness(t, nil)
 	c := h.dial()
-	base := h.clk.waiters()
-	for h.clk.waiters() <= base {
-		time.Sleep(time.Millisecond)
-	}
+	h.clk.waitForTimer(t, HelloTimeout)
 	h.clk.Advance(HelloTimeout)
 	if errCode(c.mustFrame()) != "hello_required" {
 		t.Fatal("want hello_required after 5s")
@@ -153,7 +151,7 @@ func TestGraceExitsHelper(t *testing.T) {
 	c := h.dial()
 	c.hello()
 	c.conn.Close()
-	h.settle()
+	h.clk.waitForTimer(t, GracePeriod)
 	h.clk.Advance(GracePeriod)
 	h.waitExit()
 	if h.eng.offCalls == 0 {
@@ -170,7 +168,7 @@ func TestGracePreservesState(t *testing.T) {
 	c.send(map[string]any{"id": 3, "cmd": "exclude", "args": map[string]any{"adapter": "Wi-Fi"}})
 	drainResponses(c, 3)
 	c.conn.Close()
-	h.settle()
+	h.clk.waitForTimer(t, GracePeriod)
 	h.clk.Advance(9 * time.Second)
 	h.settle()
 	c2 := h.dial()
@@ -194,13 +192,14 @@ func TestGraceRestartsAfterFailedHello(t *testing.T) {
 	c := h.dial()
 	c.hello()
 	c.conn.Close()
-	h.settle()
+	h.clk.waitForTimer(t, GracePeriod)
 	h.clk.Advance(8 * time.Second)
 	h.settle()
 	bad := h.dial()
 	bad.send(map[string]any{"id": 1, "cmd": "status"})
 	bad.expectEOF()
-	h.settle()
+	// The first grace timer is now 2 s from firing; this is the restarted one.
+	h.clk.waitForTimer(t, GracePeriod)
 	h.clk.Advance(8 * time.Second)
 	h.settle()
 	select {
@@ -212,9 +211,95 @@ func TestGraceRestartsAfterFailedHello(t *testing.T) {
 	h.waitExit()
 }
 
+// TestGraceAfterFirstClientLeavesBeforeHello covers a client that connects
+// and goes before its hello completes when no session has ever existed. Its
+// arrival cancels the startup timer, so the grace period has to take over,
+// restarting in full whenever another connection comes and goes the same
+// way. Without that the helper would never exit.
+func TestGraceAfterFirstClientLeavesBeforeHello(t *testing.T) {
+	logs := &lockedLog{}
+	h := startHarness(t, func(c *Config, _ *fakeEngine) { c.Stderr = logs })
+	first := h.dial()
+	first.conn.Close()
+	h.clk.waitForTimer(t, GracePeriod)
+	h.clk.Advance(8 * time.Second)
+	h.settle()
+
+	second := h.dial()
+	second.send(map[string]any{"id": 1, "cmd": "status"})
+	if errCode(second.mustFrame()) != "hello_required" {
+		t.Fatal("want hello_required")
+	}
+	second.expectEOF()
+	// The first grace timer is now 2 s from firing; this is the restarted one.
+	h.clk.waitForTimer(t, GracePeriod)
+	h.clk.Advance(8 * time.Second)
+	h.settle()
+	select {
+	case <-h.exited:
+		t.Fatal("grace should have restarted, helper exited too early")
+	default:
+	}
+	h.clk.Advance(2 * time.Second)
+	h.waitExit()
+	if h.eng.offCalls == 0 {
+		t.Fatal("engine Off should be called on shutdown")
+	}
+	if !strings.Contains(logs.String(), "client gone") {
+		t.Fatalf("want the grace period's \"client gone\" line, got:\n%s", logs.String())
+	}
+}
+
+// TestArrivalCancelsGrace covers a client that connects while the grace
+// timer runs, before or after a session existed, and has not said hello
+// when the timer would have fired: Lychee reconnecting late in the grace
+// period, or starting again after a crash. The connection's arrival cancels
+// the timer, so the helper is still there to take the hello. The hello would
+// cancel it as well, but only once it arrives.
+func TestArrivalCancelsGrace(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		leave func(h *harness)
+	}{
+		{"no session yet", func(h *harness) { h.dial().conn.Close() }},
+		{"after a session", func(h *harness) {
+			c := h.dial()
+			c.hello()
+			c.conn.Close()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := startHarness(t, nil)
+			tc.leave(h)
+			h.clk.waitForTimer(t, GracePeriod)
+			h.clk.Advance(8 * time.Second)
+			h.settle()
+
+			c := h.dial()
+			// The connection's hello timer is set once its arrival has been
+			// sent to the server loop; the settle lets the loop take it.
+			h.clk.waitForTimer(t, HelloTimeout)
+			h.settle()
+			// Past the first timer's deadline, before the hello timeout.
+			h.clk.Advance(3 * time.Second)
+			h.settle()
+			select {
+			case <-h.exited:
+				t.Fatal("the grace timer fired while a new connection was about to say hello")
+			default:
+			}
+			c.hello()
+			c.send(map[string]any{"id": 2, "cmd": "status"})
+			if ok, _ := responseByID(c, 2)["ok"].(bool); !ok {
+				t.Fatal("the new session does not answer status")
+			}
+		})
+	}
+}
+
 func TestStartupTimeout(t *testing.T) {
 	h := startHarness(t, nil)
-	h.settle()
+	h.clk.waitForTimer(t, StartupTimeout)
 	h.clk.Advance(StartupTimeout)
 	h.waitExit()
 }

@@ -1,92 +1,26 @@
-import { TAILSCALE_EXIT_NODE_MESSAGE } from '@shared/mergeMessages'
+import {
+  mergeStatusView as sharedStatusView,
+  type MergeStatusFacts,
+  type MergeStatusView,
+  type MergeTone
+} from '@shared/mergeStatusText'
 import type {
   DownloadState,
   LimitExcludeReason,
   MergeAdapter,
   MergeLinkState,
   MergeState,
-  MergeStatus,
   NetworkInterfaceInfo,
   NetworkInterfaceKind,
   NetworkPreferences
 } from '@shared/types'
 
-/** How a status reads: `active` merging, `idle` nothing to do, `busy` on its way, `attention`
- * something only the user can sort out, `error` it went wrong. */
-export type MergeTone = 'active' | 'idle' | 'busy' | 'attention' | 'error'
+export type { MergeStatusView, MergeTone }
 
-export interface MergeStatusView {
-  /** The status word beside the switch, and the sidebar dot's tooltip. */
-  label: string
-  tone: MergeTone
-  /** A sentence under it saying what is going on or what to do, when there's more to say. */
-  hint: string | null
-}
-
-const STATUS: Record<MergeStatus, { label: string; tone: MergeTone; hint: string | null }> = {
-  off: { label: 'Off', tone: 'idle', hint: null },
-  starting: { label: 'Starting…', tone: 'busy', hint: null },
-  on: { label: 'Merging', tone: 'active', hint: null },
-  paused_auto: {
-    label: 'Paused: one connection',
-    tone: 'idle',
-    hint: 'Only one connection works right now. Combining picks up again once two do.'
-  },
-  error: { label: 'Error', tone: 'error', hint: null },
-  reconnecting: { label: 'Reconnecting…', tone: 'busy', hint: null },
-  stopped: {
-    label: 'Helper stopped',
-    tone: 'error',
-    hint: 'Switch combining off and on to start it again.'
-  },
-  needs_permission: {
-    label: 'Needs permission',
-    tone: 'attention',
-    hint: 'Combining connections needs an administrator’s approval. Switch it on again to be asked again.'
-  },
-  needs_admin: { label: 'Needs an administrator account', tone: 'attention', hint: null },
-  not_installed: {
-    label: 'Helper not installed',
-    tone: 'attention',
-    hint: 'The network helper that combines connections isn’t set up on this computer.'
-  },
-  out_of_date: {
-    label: 'Helper out of date',
-    tone: 'attention',
-    hint: 'Update Lychee, or reinstall it, to get a network helper that matches.'
-  },
-  unsupported: {
-    label: 'Unsupported here',
-    tone: 'attention',
-    hint: 'This computer can’t combine connections system-wide.'
-  },
-  another_tool: {
-    label: 'Another connection-merging tool is running',
-    tone: 'attention',
-    hint: 'Quit or uninstall the other tool, then switch combining on again.'
-  },
-  exit_node: {
-    label: 'Tailscale exit node',
-    tone: 'attention',
-    hint: TAILSCALE_EXIT_NODE_MESSAGE
-  },
-  unavailable: { label: 'Helper unavailable', tone: 'error', hint: null }
-}
-
-/** Every status word in one place: the page, the sidebar and the tests read them from here. */
-export function mergeStatusView(
-  state: Pick<MergeState, 'status' | 'message' | 'helper'>
-): MergeStatusView {
-  const entry = STATUS[state.status] ?? STATUS.unavailable
-  const message = state.message?.trim() || null
-  if (state.status === 'error') {
-    return { ...entry, label: message ? `Error: ${message}` : 'Error', hint: null }
-  }
-  // Before a helper has answered, starting one may be waiting on the OS's administrator prompt.
-  if (state.status === 'starting' && !state.helper) {
-    return { ...entry, hint: 'Your computer may ask for an administrator’s password.' }
-  }
-  return { ...entry, hint: message && message !== entry.hint ? message : entry.hint }
+/** A status as the page and the sidebar show it (see mergeStatusText.ts), worded for the OS
+ * Lychee runs on. */
+export function mergeStatusView(state: MergeStatusFacts): MergeStatusView {
+  return sharedStatusView(state, window.lychee.platform)
 }
 
 /** The sidebar dot: teal merging, amber needing the user, red failed, grey otherwise. */

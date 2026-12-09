@@ -32,7 +32,9 @@ const (
 
 var openName = tunName
 
-var staleHook func()
+// staleHook removes the platform's residue of a helper that did not shut
+// down, and returns one line for each thing it removed or put back.
+var staleHook func() []string
 
 var (
 	routes4 = []string{"0.0.0.0/1", "128.0.0.0/1"}
@@ -194,11 +196,18 @@ func (t *Tun) teardown() {
 	t.dev, t.stk, t.idx, t.on = nil, nil, 0, false
 }
 
-func CleanupStale() {
+// CleanupStale removes what a helper that did not shut down left behind: the
+// platform's residue (staleHook) and the capture routes on a surviving
+// lychee-netd adapter. It returns one line for each thing it removed or put
+// back, for the caller to log.
+func CleanupStale() []string {
+	var done []string
 	if staleHook != nil {
-		staleHook()
+		done = staleHook()
 	}
 	if ifc, err := net.InterfaceByName(tunName); err == nil {
 		delRoutes(ifc.Index)
+		done = append(done, fmt.Sprintf("removed the capture routes from a leftover %s adapter (index %d)", tunName, ifc.Index))
 	}
+	return done
 }

@@ -46,6 +46,15 @@ import { testKnobs } from '../testKnobs'
 import { showUpdateMenu, updateState } from '../updater'
 import { setInterfaceSize } from '../windowZoom'
 
+/** The e2e suite's stand-in for `tailscale status --json` (see testKnobs.tailscaleStatus). */
+function recordedTailscaleStatus(
+  knob: string | undefined
+): (() => Promise<string | null>) | undefined {
+  if (knob === undefined) return undefined
+  if (knob === 'none') return async () => null
+  return async () => readFileSync(knob, 'utf8')
+}
+
 async function openNetworkSettings(): Promise<void> {
   if (process.platform === 'win32') {
     await shell.openExternal('ms-settings:network-status')
@@ -59,6 +68,42 @@ async function openNetworkSettings(): Promise<void> {
       // Best-effort
     }
   }
+}
+
+const NETD_NOTICES = 'THIRD-PARTY-NOTICES-netd.md'
+const NETD_BUILD_OS: Partial<Record<NodeJS.Platform, string>> = {
+  darwin: 'mac',
+  win32: 'win',
+  linux: 'linux'
+}
+
+/** The license notices to show, best first: the network helper's (its Go modules, the Go
+ * standard library and net-merge), then Lychee's NOTICE. A development build reads them where
+ * scripts/build-netd.mjs writes them, for the host's own target. */
+function thirdPartyNoticesFiles(): string[] {
+  if (app.isPackaged) {
+    return [
+      join(process.resourcesPath, 'helper', NETD_NOTICES),
+      join(process.resourcesPath, 'NOTICE')
+    ]
+  }
+  const root = app.getAppPath()
+  const os = NETD_BUILD_OS[process.platform]
+  const target = os && `${os}-${process.arch === 'arm64' ? 'arm64' : 'x64'}`
+  return [
+    ...(target ? [join(root, 'build', 'netd', target, NETD_NOTICES)] : []),
+    join(root, 'NOTICE')
+  ]
+}
+
+async function openThirdPartyNotices(): Promise<boolean> {
+  const path = thirdPartyNoticesFiles().find((candidate) => existsSync(candidate))
+  if (!path) return false
+  // openPath answers with an error message, not a rejection, when no app opens the file (common
+  // for .md and extension-less files on Windows and Linux): the folder is shown instead.
+  const error = await shell.openPath(path)
+  if (error) shell.showItemInFolder(path)
+  return true
 }
 
 /** Typed wrapper around ipcMain.handle — the channel name picks its args/result shape out of
@@ -78,7 +123,6 @@ function handle<K extends keyof IpcContract>(
 }
 
 const DESTINATION_CHECK_MS = 300
-const HELPER_PROMPT_MS = 180_000
 
 async function freeSpace(dir: string): Promise<number | null> {
   try {
@@ -130,7 +174,7 @@ export function registerIpcHandlers(
           logNetd
         ),
     version: app.getVersion(),
-    timing: testKnobs.netdControlPath ? undefined : { connectTimeoutMs: HELPER_PROMPT_MS },
+    readTailscaleStatus: recordedTailscaleStatus(testKnobs.tailscaleStatus),
     settings: {
       load: async () => (await loadSettings()).merge ?? DEFAULT_MERGE_SETTINGS,
       save: (settings) => saveSettings({ merge: settings })
@@ -287,6 +331,8 @@ export function registerIpcHandlers(
 
   handle('openDownload', async (_event, id) => manager.open(id))
 
+  handle('openThirdPartyNotices', () => openThirdPartyNotices())
+
   // The browser's sign-in is attached here, so it never passes through the window.
   handle('startDownload', async (_event, request, linkId) => {
     const browser = linkId === undefined ? undefined : pendingLink(linkId)?.browser
@@ -349,6 +395,8 @@ export function registerIpcHandlers(
   )
   handle('setMergeWeight', (_event, id, weight) => pushOnFailure(merge.setWeight(id, weight)))
   handle('repairNetwork', () => merge.repair())
+  handle('installMergeHelper', () => pushOnFailure(merge.installHelper()))
+  handle('removeMergeHelper', () => pushOnFailure(merge.removeHelper()))
 
   const exportDiagnostics = async (): Promise<string | null> => {
     const target = await diagnosticsTarget(getWindow())

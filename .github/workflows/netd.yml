@@ -1,0 +1,230 @@
+name: netd
+
+# The network helper (lychee-netd) on macOS and Linux runners:
+# - its Go tests under the race detector on macOS (ci.yml runs them on Linux on every PR to main);
+# - the macOS packages, with the helper in each app checked for a valid signature and the app's
+#   architecture, which `codesign --verify --deep` on the app does not check;
+# - Lychee's own launcher and controller driving the real helper as root (e2e/netdReal.spec.ts),
+#   on macOS and Linux, and the root smoke test of the helper itself on Linux.
+# The Windows install has its own workflow, netd-windows.yml.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'native/netd/**'
+      - 'scripts/*netd*'
+      - 'scripts/before-pack.mjs'
+      - 'scripts/after-pack.mjs'
+      - 'src/main/network/**'
+      - 'src/shared/merge*'
+      - 'electron-builder.yml'
+      - 'build/**'
+      # An electron-builder upgrade can change how the helper is packed and signed, and the
+      # real-helper tests run on the Playwright these pin.
+      - 'package.json'
+      - 'package-lock.json'
+      - 'e2e/netd*'
+      - 'e2e/netd/**'
+      - 'e2e/netdReal.spec.ts'
+      - 'e2e/deviceBinding.spec.ts'
+      - '.github/workflows/netd.yml'
+
+permissions:
+  contents: read
+
+# A second push to a PR makes the first run's answer irrelevant, so don't spend a runner on it.
+concurrency:
+  group: netd-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-macos:
+    name: Go tests (macOS, race detector)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/netd/go.mod
+          cache-dependency-path: native/netd/go.sum
+
+      # The engine's SOCKS tests bind 127.0.0.2 and 127.0.0.3, which macOS does not give lo0 by
+      # itself; without these aliases the tests skip.
+      - name: Loopback aliases for the engine tests
+        timeout-minutes: 2
+        run: |
+          sudo -n ifconfig lo0 alias 127.0.0.2/32
+          sudo -n ifconfig lo0 alias 127.0.0.3/32
+
+      - name: Vet
+        working-directory: native/netd
+        run: go vet ./...
+
+      # Three runs each, so a timing-dependent test has more than one chance to fail.
+      - name: Test with the race detector
+        working-directory: native/netd
+        run: go test -race -count=3 ./...
+
+  package-macos:
+    name: macOS packages
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/netd/go.mod
+          cache-dependency-path: native/netd/go.sum
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      # Both architectures, as a release builds them. beforePack builds each one's helper and afterPack
+      # checks it (scripts/check-netd-package.mjs); signing then covers it through mac.binaries.
+      - name: Package
+        run: npx electron-builder --mac dir --x64 --arm64 --publish never
+
+      # The helper sits in Contents/Resources, where `codesign --verify --deep` on the app checks
+      # only that its bytes are unchanged, so an unsigned helper, or one built for the other
+      # architecture, passes that check.
+      - name: Check the helper in each app
+        shell: bash
+        run: |
+          check() {
+            local app=$1 arch=$2
+            local helper=$app/Contents/Resources/helper/lychee-netd
+            codesign --verify --strict -vv "$helper"
+            local sig
+            sig=$(codesign -dvv "$helper" 2>&1)
+            grep -E '^(Signature|Authority|TeamIdentifier|CodeDirectory)' <<< "$sig"
+            # Go's linker ad-hoc signs every darwin/arm64 binary, and that signature verifies too, so
+            # only its flag shows that electron-builder never signed the helper.
+            if grep -E '^CodeDirectory .*linker-signed' <<< "$sig" > /dev/null; then
+              echo "::error::$helper has only the Go linker's signature: electron-builder did not sign it"
+              return 1
+            fi
+            local app_archs helper_archs
+            app_archs=$(lipo -archs "$app/Contents/MacOS/Lychee")
+            helper_archs=$(lipo -archs "$helper")
+            echo "$app: app $app_archs, helper $helper_archs"
+            if [ "$app_archs" != "$arch" ] || [ "$helper_archs" != "$arch" ]; then
+              echo "::error::$app should be $arch only: the app is $app_archs, its helper $helper_archs"
+              return 1
+            fi
+          }
+          check dist/mac/Lychee.app x86_64
+          check dist/mac-arm64/Lychee.app arm64
+
+  real-helper-macos:
+    name: Real helper (macOS)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/netd/go.mod
+          cache-dependency-path: native/netd/go.sum
+
+      # The spec drives Lychee's TypeScript under Node and never starts Electron.
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build lychee-netd
+        run: node scripts/build-netd.mjs --host
+
+      # The one-time setup runs through sudo in place of the administrator prompt; the runner's sudo
+      # needs no password. It installs the helper and the sudoers rule, starts combining through
+      # them, and removes both again. With one network on the runner, the two-uplink check is
+      # reported as not run.
+      - name: Real helper tests
+        run: npx playwright test e2e/netdReal.spec.ts
+        env:
+          LYCHEE_E2E_REAL_NETD: '1'
+          LYCHEE_E2E_SKIP_BUILD: '1'
+
+      # Each test attaches the controller and launcher log, which Playwright keeps in the HTML report
+      # (on when CI is set, in playwright.config.ts) and not in test-results/. test-results/ holds
+      # only what a test writes there itself.
+      - name: Upload the test report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: netd-real-macos
+          path: |
+            playwright-report
+            test-results
+          retention-days: 14
+          if-no-files-found: ignore
+
+  root-smoke-linux:
+    name: Real helper and root smoke (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/netd/go.mod
+          cache-dependency-path: native/netd/go.sum
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      # setcap, for the capability-mode test. ip, pgrep, curl and xvfb-run come with the runner.
+      - name: Install setcap
+        run: sudo apt-get update && sudo apt-get install -y libcap2-bin
+
+      - name: Build lychee-netd
+        run: node scripts/build-netd.mjs --target linux-x64
+
+      # Run as the runner user: the script starts the helper with sudo itself, so that SUDO_UID
+      # names the only user who may connect. A runner has one network, so the two-uplink checks are
+      # skipped.
+      - name: Root smoke test of the helper
+        run: bash native/netd/scripts/linux-e2e.sh "$PWD/build/netd/linux-x64/lychee-netd"
+        env:
+          LYCHEE_SMOKE_SINGLE_NIC: '1'
+
+      # Lychee's launcher through a pkexec shim, capability mode, a crash and Repair network, and a
+      # restart that reattaches, against the helper built above.
+      - name: Real helper tests
+        run: xvfb-run --auto-servernum npx playwright test e2e/netdReal.spec.ts
+        env:
+          LYCHEE_E2E_REAL_NETD: '1'
+          LYCHEE_E2E_SKIP_BUILD: '1'
+
+      # The HTML report, with each test's log, as on macOS.
+      - name: Upload the test report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: netd-real-linux
+          path: |
+            playwright-report
+            test-results
+          retention-days: 14
+          if-no-files-found: ignore

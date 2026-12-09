@@ -136,6 +136,9 @@ export class LycheeApp {
             LYCHEE_E2E_INTERFACES: interfacesEnv(NETWORKS),
             // Torrent tests find their peers from the link itself; a run never joins the real DHT.
             LYCHEE_E2E_DHT: '0',
+            // The helper refuses to merge while Tailscale uses an exit node; tests must not depend
+            // on the Tailscale of the machine they run on.
+            LYCHEE_E2E_TAILSCALE_STATUS: 'none',
             ...this.extraEnv
           }
         })

@@ -441,7 +441,8 @@ test.describe('handshake and sessions (12.3)', () => {
           effective: 'refused',
           detail: expect.stringContaining('auto: refused')
         },
-        tun: { name: null, open: false }
+        // The default identity is a macOS helper, whose utun exists from startup (10.2 step 8).
+        tun: { name: 'utun5', open: true }
       }
     })
     expect(Object.keys(hello.state.data)).toEqual([
@@ -599,21 +600,51 @@ test.describe('handshake and sessions (12.3)', () => {
     expect((await fake.exited).code).toBe(0)
   })
 
-  test('the first accepted connection cancels the startup timer', async ({ netd }) => {
+  test('the first accepted connection cancels the startup timer; if it leaves before hello the grace period runs', async ({
+    netd
+  }) => {
     const fake = await netd.start()
+    netd.clock.advance(25000)
     const client = await netd.connect()
     await fake.waitForConnections(1)
+    // The connection times out on hello at 30 s, when the startup timer would have fired. That
+    // timer is cancelled and nobody else is waiting, so the 10 s timer of 10.3 rule 3 starts (10.2).
+    const grace = netd.once(fake, 'grace')
+    netd.clock.advance(5000)
+    expect(errorOf(await client.readJson<Response>()).code).toBe('hello_required')
+    await grace
+    expect(fake.view.exited).toBe(false)
+    netd.clock.advance(9999)
+    expect(fake.view.exited).toBe(false)
+    netd.clock.advance(1)
+    expect((await fake.exited).code).toBe(0)
+  })
+
+  test('a connection during that grace period cancels it and can become the first session', async ({
+    netd
+  }) => {
+    const fake = await netd.start()
+    const first = await netd.connect()
+    await fake.waitForConnections(1)
+    const grace = netd.once(fake, 'grace')
+    await first.send('garbage\n')
+    expect(errorOf(await first.readJson<Response>()).code).toBe('bad_request')
+    await first.expectEof()
+    await grace
+    netd.clock.advance(9000)
+    const second = await netd.connect()
+    const { response } = await netd.hello(second)
+    expect(resultOf(response).session).toBe(1)
+    expect(fake.view.graceRunning).toBe(false)
     netd.clock.advance(30000)
     expect(fake.view.exited).toBe(false)
-    // (The connection itself timed out on hello at 5 s.)
-    expect(errorOf(await client.readJson<Response>()).code).toBe('hello_required')
   })
 
   test('quit answers, closes the connection and exits 0; nothing listens afterwards', async ({
     netd
   }) => {
     const { fake, client } = await netd.session()
-    // Off with no adapter open: quit changes nothing, so no state event precedes the response.
+    // Off: quit turns nothing off, so no state event precedes the response.
     await client.request({ id: 2, cmd: 'quit' })
     expect(await client.readJson()).toEqual({ id: 2, ok: true, result: {} })
     await client.expectEof()
@@ -631,7 +662,13 @@ test.describe('handshake and sessions (12.3)', () => {
     expect(await client.readJson()).toMatchObject({
       event: 'state',
       seq: 4,
-      data: { state: 'off', autopause: { status: 'manual_off' }, tun: { name: null, open: false } }
+      // Turning off keeps the macOS utun; the shutdown after the response removes it (7.14). Quit
+      // does not tell the autopauser the user turned merging off, so it reads idle, not manual_off.
+      data: {
+        state: 'off',
+        autopause: { status: 'idle' },
+        tun: { name: 'utun5', open: true }
+      }
     })
     expect(await client.readJson()).toEqual({ id: 3, ok: true, result: {} })
     await client.expectEof()

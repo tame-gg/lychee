@@ -190,7 +190,7 @@ app.whenReady().then(async () => {
   // The macOS About window (Lychee › About Lychee); its copyright comes from electron-builder.yml.
   app.setAboutPanelOptions({
     credits:
-      'A tame.gg project. Based on Plexo (https://github.com/anmolkapil/plexo) by Anmol Kapil, MIT license.'
+      'A tame.gg project. Based on Plexo (https://github.com/anmolkapil/plexo) by Anmol Kapil, MIT license. Connection merging engine ported from net-merge (https://github.com/rohit267/net-merge) by Rohit Mahto, MIT license.'
   })
 
   // Applied before the window is created so the initial background/icon already match —

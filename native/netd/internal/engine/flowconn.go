@@ -74,8 +74,9 @@ func (b *Balancer) ListenUDP(ctx context.Context, f Family) (net.PacketConn, err
 			return nil, lastErr
 		}
 		tried[sl.key] = struct{}{}
-		lc := net.ListenConfig{Control: nics.ForceEgress(sl.Index, f == Fam6)}
-		pc, err := lc.ListenPacket(ctx, network, net.JoinHostPort(sl.ip(f).String(), "0"))
+		a := sl.addr.Load()
+		lc := net.ListenConfig{Control: nics.ForceEgress(a.index, f == Fam6)}
+		pc, err := lc.ListenPacket(ctx, network, net.JoinHostPort(a.ip(f).String(), "0"))
 		b.S.ReleaseFor(sl, f)
 		if err != nil {
 			if classify(err).linkDown {

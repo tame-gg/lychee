@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -41,6 +42,19 @@ func main() {
 }
 
 func serve(args []string) int {
+	// Lychee reads the helper's stderr through a pipe that only its main
+	// process holds. Once Lychee dies, a write there fails with EPIPE, and Go
+	// kills a program on EPIPE from fd 1 or 2 unless it handles SIGPIPE. The
+	// first such write is the disconnect line, so the grace period, reattach
+	// and the shutdown sequence (spec 10.3, 10.4) would never run. With
+	// SIGPIPE caught the write just fails; logf and logSink ignore the error.
+	// It is caught rather than ignored because exec resets a caught signal
+	// but passes an ignored one on to route, ifconfig and the other commands
+	// the helper runs. Nothing reads the channel: the signal package drops
+	// what it cannot deliver. SIGPIPE must not join the shutdown signals
+	// below, or a dead Lychee would stop the helper before its grace period.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	controlPath := fs.String("control", "", "control socket or named-pipe path")
@@ -52,21 +66,8 @@ func serve(args []string) int {
 		return control.ExitUsage
 	}
 
-	if code, err := control.CheckPrivilege(); err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
+	if code, err := preflight(systemPreflight, os.Stderr); err != nil {
 		return code
-	}
-	if code, err := control.SelfCheck(os.Stderr); err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
-		return code
-	}
-	if platform.NetMergeRunning() {
-		fmt.Fprintln(os.Stderr, "another connection-merging tool is running")
-		return control.ExitConflict
-	}
-	if !platform.SingleInstance() {
-		fmt.Fprintln(os.Stderr, "another connection-merging tool is running")
-		return control.ExitConflict
 	}
 
 	capture := control.CaptureStatus{Available: true}
@@ -74,27 +75,34 @@ func serve(args []string) int {
 		capture.Available = false
 		capture.Error = err.Error()
 	}
+	keepAdapter := runtime.GOOS == "darwin"
 
-	tr, code, err := control.Listen(*controlPath)
+	// Until the control server exists, log lines such as what the engine's
+	// startup cleanup removed go to stderr, where Lychee reads them. The
+	// cleanup runs inside start: after preflight, so with the lock held, and
+	// before the control path is created.
+	logx.SetOutput(os.Stderr)
+	eng := newEngine()
+	eng.start()
+
+	tr, code, err := listen(*controlPath)
 	if err != nil {
+		eng.close()
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return code
 	}
 	defer tr.Close()
-
-	eng := newRealEngine()
-	eng.start()
 	defer eng.close()
 
 	caps := []string{"link_counters"}
-	if runtime.GOOS == "darwin" {
+	if keepAdapter {
 		caps = append(caps, "keep_adapter_on_off")
 	}
 
 	srv := control.New(control.Config{
 		Listener:     tr.Listener,
 		PeerCheck:    tr.PeerCheck,
-		Clock:        control.RealClock(),
+		Clock:        newClock(),
 		Engine:       eng,
 		Version:      version,
 		Auth:         tr.Auth,
@@ -105,6 +113,10 @@ func serve(args []string) int {
 
 	logx.SetOutput(&logSink{w: os.Stderr, srv: srv})
 
+	if keepAdapter && capture.Available {
+		eng.warm()
+	}
+
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	go func() {
@@ -114,6 +126,67 @@ func serve(args []string) int {
 
 	fmt.Fprintln(os.Stderr, "listening on", *controlPath)
 	return srv.Serve()
+}
+
+type preflightDeps struct {
+	checkPrivilege  func() (int, error)
+	selfCheck       func(io.Writer) (int, error)
+	netMergeRunning func() bool
+	singleInstance  func() bool
+}
+
+var systemPreflight = preflightDeps{
+	checkPrivilege:  control.CheckPrivilege,
+	selfCheck:       control.SelfCheck,
+	netMergeRunning: platform.NetMergeRunning,
+	singleInstance:  platform.SingleInstance,
+}
+
+// helperEngine is the engine as serve uses it: what the control server
+// drives, and the start, warm and close steps around it.
+type helperEngine interface {
+	control.Engine
+	start()
+	warm()
+	close()
+}
+
+// newEngine builds the engine that serve runs. Tests replace it, with
+// systemPreflight, to run serve past preflight without touching the system.
+var newEngine = func() helperEngine { return newRealEngine() }
+
+// listen creates the control channel and newClock gives the control server
+// its clock. The test that runs serve in a child process replaces both,
+// because the real control path needs root on macOS and the real grace
+// period is 10 s.
+var (
+	listen   = control.Listen
+	newClock = control.RealClock
+)
+
+var (
+	errNetMergeRunning = errors.New("another connection-merging tool is running")
+	errAlreadyRunning  = errors.New("lychee-netd is already running")
+)
+
+func preflight(d preflightDeps, stderr io.Writer) (int, error) {
+	if code, err := d.checkPrivilege(); err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return code, err
+	}
+	if code, err := d.selfCheck(stderr); err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return code, err
+	}
+	if d.netMergeRunning() {
+		fmt.Fprintln(stderr, errNetMergeRunning)
+		return control.ExitConflict, errNetMergeRunning
+	}
+	if !d.singleInstance() {
+		fmt.Fprintln(stderr, errAlreadyRunning)
+		return control.ExitConflict, errAlreadyRunning
+	}
+	return control.ExitOK, nil
 }
 
 type logSink struct {

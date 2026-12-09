@@ -133,7 +133,7 @@ func TestRefusedPeerGetsNoBytes(t *testing.T) {
 		cfg.Stderr = logs
 	})
 	c := h.dial()
-	c.send(map[string]any{"id": 1, "cmd": "hello", "args": map[string]any{"protocol": []int{1}, "client": "lychee", "client_version": "0.2.0"}})
+	c.sendMayClose(c.frame(map[string]any{"id": 1, "cmd": "hello", "args": map[string]any{"protocol": []int{1}, "client": "lychee", "client_version": "0.2.0"}}))
 	if frame, ok := c.readFrame(); ok {
 		t.Fatalf("a refused peer must get no bytes, got %v", frame)
 	}

@@ -7,6 +7,7 @@ import { ToggleGroup, ToggleGroupItem } from './ui/toggle-group'
 const PLEXO_URL = 'https://github.com/anmolkapil/plexo'
 const TAME_URL = 'https://tame.gg'
 const REPO_URL = 'https://github.com/tame-gg/lychee'
+const NET_MERGE_URL = 'https://github.com/rohit267/net-merge'
 
 /** Auto, or a fixed zoom for the window's content (see main/interfaceZoom.ts). Set once, so it
  * lives here rather than in the status bar with the toggles flipped day to day. */
@@ -96,6 +97,22 @@ export function AboutPopover(): React.JSX.Element {
             Plexo
           </a>{' '}
           by Anmol Kapil, MIT license.
+        </div>
+        <div>
+          Connection merging engine ported from{' '}
+          <a href={NET_MERGE_URL} target="_blank" rel="noreferrer" className="underline">
+            net-merge
+          </a>{' '}
+          by Rohit Mahto, MIT license.
+        </div>
+        <div>
+          <button
+            type="button"
+            className="underline"
+            onClick={() => void window.lychee.openThirdPartyNotices().catch(() => false)}
+          >
+            Third-party notices
+          </button>
         </div>
         <div className="my-1.5 border-t-[0.5px] border-border" />
         <InterfaceSizeToggle />

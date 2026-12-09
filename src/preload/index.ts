@@ -38,6 +38,7 @@ const lycheeApi = {
   readClipboardText: () => invoke('readClipboardText'),
   revealDownload: (id: string) => invoke('revealDownload', id),
   openDownload: (id: string) => invoke('openDownload', id),
+  openThirdPartyNotices: () => invoke('openThirdPartyNotices'),
   startDownload: (request: IpcContract['startDownload']['args'][0], linkId?: string) =>
     invoke('startDownload', request, linkId),
   listDownloads: () => invoke('listDownloads'),
@@ -69,6 +70,8 @@ const lycheeApi = {
   setMergeNetwork: (id: string, enabled: boolean) => invoke('setMergeNetwork', id, enabled),
   setMergeWeight: (id: string, weight: number | 'auto') => invoke('setMergeWeight', id, weight),
   repairNetwork: () => invoke('repairNetwork'),
+  installMergeHelper: () => invoke('installMergeHelper'),
+  removeMergeHelper: () => invoke('removeMergeHelper'),
   exportDiagnostics: () => invoke('exportDiagnostics'),
 
   /** pendingLinks() has the new link. */

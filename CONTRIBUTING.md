@@ -11,7 +11,7 @@ npm install
 npm run dev
 ```
 
-Requires Node.js 22.12+ and npm 9+, on Windows, macOS, or Linux. Packaging (`npm run build` and every `build:*` script) also needs Go 1.27+ for the network helper, `lychee-netd` (`native/netd`, built by `npm run build:netd`); `go.mod` pins the exact toolchain, which Go fetches on its own. The helper's Go tests (`npm run test:netd`) on macOS need the loopback aliases `sudo ifconfig lo0 alias 127.0.0.2/32` and `127.0.0.3/32`.
+Requires Node.js 22.12+ and npm 9+, on Windows, macOS, or Linux. Packaging (`npm run build` and every `build:*` script) also needs Go 1.27+ for the network helper, `lychee-netd` (`native/netd`, built by `npm run build:netd`). The helper is always built with the exact Go release that `go.mod`'s `toolchain` line names: the build sets `GOTOOLCHAIN` to it, and Go downloads that release through its module proxy the first time if it is not the one installed. The helper's Go tests (`npm run test:netd`) need no root; on macOS a few of them skip unless the loopback aliases `sudo ifconfig lo0 alias 127.0.0.2/32` and `127.0.0.3/32` exist.
 
 ## Packaging
 
@@ -28,10 +28,15 @@ npm run lint
 npm run typecheck
 npm run format
 npm run test:unit
+npm run test:netd
 npm run test:e2e:smoke
 ```
 
-CI runs these checks on every pull request, with formatting checked rather than applied — if it flags something, `npm run format` fixes it.
+CI runs these checks on every pull request, with formatting checked rather than applied — if it flags something, `npm run format` fixes it. The workflows in `.github/workflows`:
+
+- `ci.yml`, on every pull request: lint, typecheck, the format check, the unit tests, the helper's Go tests and `go vet` for its Windows and macOS builds; the e2e smoke suite and the connection-merging specs, which need no real helper; a Linux package; and on Windows, the torrent engine and connection pinning.
+- `netd.yml`, when a pull request touches the network helper (`native/netd`, its build and packaging scripts, `src/main/network`, the merge files in `src/shared`, `electron-builder.yml`, `build/` or the helper's e2e specs): the Go tests on macOS with the race detector, both macOS packages with a signature and architecture check of the helper inside each, the real-helper spec on macOS and Linux, and the Linux root smoke test.
+- `netd-windows.yml`, when one touches the helper or its Windows install: the Go tests on Windows, and the helper installed, started and removed on a Windows runner.
 
 `main` takes changes by pull request only: direct pushes and force-pushes are rejected, and CI has to be green before a PR can merge.
 
@@ -50,6 +55,18 @@ LYCHEE_CHAOS_SEED=<seed> npx playwright test e2e/chaos.spec.ts  # replay a chaos
 
 Tests build the app first; set `LYCHEE_E2E_SKIP_BUILD=1` when `out/` is already fresh. Known bugs are written as `test.fail(...)` — when a fix lands, Playwright reports the test as unexpectedly passing, and the marker comes off. Retries are deliberately off: a download test that passes only on a retry has found a race.
 
+### The network helper
+
+`npm run test:netd` runs `go vet` and the Go tests of `lychee-netd`. The specs for its control channel and Lychee's side of it (`e2e/netd*.spec.ts`, `e2e/merge*.spec.ts`, `e2e/networkPage.spec.ts`) run against a fake helper and need neither Go nor administrator rights; [`e2e/netd/README.md`](e2e/netd/README.md) describes the fake.
+
+`e2e/netdReal.spec.ts` runs the real helper through Lychee's own launcher and controller. It changes this machine's routing and runs commands as root, so it is skipped unless `LYCHEE_E2E_REAL_NETD=1` is set. Run it as a normal user with passwordless sudo (`sudo -n true` must succeed without a terminal), with Go and curl installed, and on macOS with no Lychee helper installed:
+
+```bash
+LYCHEE_E2E_REAL_NETD=1 npx playwright test e2e/netdReal.spec.ts
+```
+
+It builds the helper for this machine first; `LYCHEE_E2E_SKIP_BUILD=1` reuses one already built at Lychee's version. [`e2e/netd/README.md`](e2e/netd/README.md) lists its other settings. The helper's own smoke tests, `native/netd/scripts/linux-e2e.sh`, `macos-smoke.sh` and `windows-smoke.ps1`, drive it over the control channel and check that two connections are really combined; each script's header says what it needs.
+
 ## Making changes
 
 - Keep PRs focused — one fix or feature per PR is easier to review than a bundle of unrelated changes.
@@ -59,9 +76,9 @@ Tests build the app first; set `LYCHEE_E2E_SKIP_BUILD=1` when `out/` is already 
 
 ## Releasing
 
-A release ships seven files: `Lychee` for macOS (Apple silicon and Intel `.dmg`), Windows (one installer for x64 and ARM64) and Linux (`AppImage` and `.deb`, x86_64 and ARM64). The download links on [tame.gg/projects/lychee](https://tame.gg/projects/lychee) point at the latest GitHub Release, and the release notes label each file from its name (`release/downloads.js`), so keep the naming in `electron-builder.yml` intact.
+A release ships nine files: `Lychee` for macOS (Apple silicon and Intel `.dmg`), Windows (one installer for x64 and ARM64) and Linux (`AppImage`, `.deb`, and `.rpm`, x86_64 and ARM64). The download links on [tame.gg/projects/lychee](https://tame.gg/projects/lychee) point at the latest GitHub Release, and the release notes label each file from its name (`release/downloads.js`), so keep the naming in `electron-builder.yml` intact.
 
-First bump the version and add its entry at the top of `release/changelog.js`, in one PR. The entry becomes the release notes, and a tag without one stops before building. A release that changes `lychee-netd` sets `netd: true` on that entry. The notes then include: "On Mac and the Linux AppImage, turning it on asks for an administrator password each time; Linux deb and rpm installs need nothing extra."
+First bump the version and add its entry at the top of `release/changelog.js`, in one PR. The entry becomes the release notes, and a tag without one stops before building. Every release replaces `lychee-netd`, because the helper carries Lychee's version and Lychee runs no helper of another version, so the notes of every release after v0.1.3 end with: "On Mac, combining connections asks once for an administrator password after this update, to set up or update the network helper. The Linux AppImage asks each time Lychee starts the helper; deb and rpm installs need nothing extra once you are in the `lychee` group, which installing them with `sudo` does from your next login."
 
 ```bash
 npm version <version> --no-git-tag-version     # e.g. 0.1.1

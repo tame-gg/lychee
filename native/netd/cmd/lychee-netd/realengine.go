@@ -7,6 +7,7 @@ import (
 
 	"github.com/tame-gg/lychee/native/netd/internal/control"
 	"github.com/tame-gg/lychee/native/netd/internal/engine"
+	"github.com/tame-gg/lychee/native/netd/internal/logx"
 	"github.com/tame-gg/lychee/native/netd/internal/nics"
 	"github.com/tame-gg/lychee/native/netd/internal/tun"
 )
@@ -32,6 +33,9 @@ type realEngine struct {
 	samplers  map[string]*linkSampler
 	stop      chan struct{}
 	lastTick  time.Time
+	discover  func([]string, map[string]float64) ([]nics.Nic, []nics.Skip, error)
+	octets    func(int) (uint64, uint64, bool)
+	stale     func() []string
 }
 
 func newRealEngine() *realEngine {
@@ -47,15 +51,32 @@ func newRealEngine() *realEngine {
 		overrides: map[string]float64{},
 		samplers:  map[string]*linkSampler{},
 		stop:      make(chan struct{}),
+		discover:  nics.DiscoverNicsDetailed,
+		octets:    nics.Octets,
+		stale:     tun.CleanupStale,
 	}
 	return e
 }
 
+// start removes what an earlier helper left behind when it did not shut
+// down, then runs the first discovery and starts the loops. serve calls it
+// only once the single-instance lock is held, so no other helper can own the
+// routes and rules the cleanup removes, and a running net-merge has already
+// made the helper exit. The cleanup comes before discovery because on Linux
+// a leftover default route in one of the helper's own tables would make its
+// adapter look connected.
 func (e *realEngine) start() {
+	e.clearStale()
 	e.rescan()
 	go e.sched.RunProbes(e.stop)
 	go e.rescanLoop()
 	go e.tickLoop()
+}
+
+func (e *realEngine) warm() {
+	if err := e.t.Warm(); err != nil {
+		logx.Printf("warning: could not create the capture adapter at startup: %v\n", err)
+	}
 }
 
 func (e *realEngine) close() {
@@ -89,9 +110,10 @@ func (e *realEngine) tickLoop() {
 		case <-e.stop:
 			return
 		case now := <-t.C:
-			e.sched.Tick(now.Sub(last))
+			dt := now.Sub(last)
+			e.sched.Tick(dt)
 			last = now
-			e.sampleExcluded()
+			e.sampleExcluded(dt)
 		}
 	}
 }
@@ -108,7 +130,7 @@ func (e *realEngine) rescan() {
 	}
 	e.mu.Unlock()
 
-	found, skipped, err := nics.DiscoverNicsDetailed(nil, weights)
+	found, skipped, err := e.discover(nil, weights)
 	if err != nil {
 		return
 	}
@@ -119,12 +141,12 @@ func (e *realEngine) rescan() {
 		}
 	}
 	e.sched.Update(included)
-	for name := range weights {
-		e.sched.SetWeightOverride(name, weights[name])
-	}
 
 	sig := discoverySignature(found, skipped)
 	e.mu.Lock()
+	for name, w := range e.overrides {
+		e.sched.SetWeightOverride(name, w)
+	}
 	e.lastNics = found
 	e.skipped = skipped
 	if sig != e.discSig {
@@ -150,7 +172,8 @@ func discoverySignature(found []nics.Nic, skipped []nics.Skip) string {
 	return b.String()
 }
 
-func (e *realEngine) sampleExcluded() {
+func (e *realEngine) sampleExcluded(dt time.Duration) {
+	sec := dt.Seconds()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	live := map[string]bool{}
@@ -165,14 +188,14 @@ func (e *realEngine) sampleExcluded() {
 			e.samplers[n.Name] = s
 		}
 		s.idx = n.Index
-		in, out, ok := nics.Octets(n.Index)
+		in, out, ok := e.octets(n.Index)
 		if !ok {
 			s.primed, s.inRate, s.outRate = false, 0, 0
 			continue
 		}
-		if s.primed && in >= s.inPrev && out >= s.outPrev {
-			s.inRate = float64(in - s.inPrev)
-			s.outRate = float64(out - s.outPrev)
+		if s.primed && sec > 0 && in >= s.inPrev && out >= s.outPrev {
+			s.inRate = float64(in-s.inPrev) / sec
+			s.outRate = float64(out-s.outPrev) / sec
 		}
 		s.inPrev, s.outPrev, s.primed = in, out, true
 	}
@@ -222,6 +245,7 @@ func (e *realEngine) Adapters() []control.AdapterInfo {
 		if n.IP6 != nil {
 			a.IP6 = n.IP6.String()
 		}
+		a.Description = n.Desc
 		if _, ok := e.overrides[n.Name]; ok {
 			a.WeightMode = "manual"
 		}
@@ -267,11 +291,18 @@ func (e *realEngine) V6Mode() engine.V6Mode     { return e.bal.V6Mode() }
 func (e *realEngine) V6Allowed() bool           { return e.bal.V6Allowed() }
 func (e *realEngine) V6State() string           { return e.bal.V6State() }
 
-func (e *realEngine) knownLocked(name string) bool {
+func (e *realEngine) discoveredLocked(name string) bool {
 	for _, n := range e.lastNics {
 		if n.Name == name {
 			return true
 		}
+	}
+	return false
+}
+
+func (e *realEngine) knownLocked(name string) bool {
+	if e.discoveredLocked(name) {
+		return true
 	}
 	for _, s := range e.skipped {
 		if s.Name == name {
@@ -297,13 +328,10 @@ func (e *realEngine) SetExcluded(name string, excluded bool) error {
 
 func (e *realEngine) SetWeight(name string, weight float64, auto bool) error {
 	e.mu.Lock()
-	_, hasOverride := e.overrides[name]
-	e.mu.Unlock()
-	if !hasOverride && !e.sched.HasSlot(name) {
+	defer e.mu.Unlock()
+	if _, ok := e.overrides[name]; !ok && !e.discoveredLocked(name) && !e.sched.HasSlot(name) {
 		return control.ErrUnknownAdapter
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	if auto {
 		delete(e.overrides, name)
 		e.sched.ClearWeightOverride(name)
@@ -315,8 +343,16 @@ func (e *realEngine) SetWeight(name string, weight float64, auto bool) error {
 }
 
 func (e *realEngine) Cleanup() error {
-	tun.CleanupStale()
+	e.clearStale()
 	return nil
+}
+
+// clearStale runs tun.CleanupStale and logs each thing it removed or put
+// back. Nothing is logged when there was nothing to clear.
+func (e *realEngine) clearStale() {
+	for _, line := range e.stale() {
+		logx.Printf("cleanup: %s\n", line)
+	}
 }
 
 var _ control.Engine = (*realEngine)(nil)

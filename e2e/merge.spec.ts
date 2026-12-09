@@ -153,6 +153,10 @@ test('a helper that exits with a code is stopped, with that code mapped and the 
   lychee,
   netd
 }) => {
+  test.skip(
+    process.platform === 'win32',
+    'the exit report is a file beside the Unix socket; a Windows control channel is a named pipe'
+  )
   const fake = await netd.start({ helperVersion: version })
   await lychee.api.setMerging(true)
   await expect.poll(async () => ((await lychee.api.mergeState()) as MergeState).status).toBe('on')
@@ -170,7 +174,26 @@ test('a helper that exits with a code is stopped, with that code mapped and the 
     'Helper stopped unexpectedly: another connection-merging tool is running'
   )
   expect(state.history.down.en0).toHaveLength(2)
+  // A stopped helper is not something the user has to fix first, so the switch stays on.
   expect(state.settings.enabled).toBe(true)
+  // The rows stay, so the kept history still has its order, but show nothing live.
+  expect(state.adapters.map((adapter) => [adapter.name, adapter.present])).toEqual([
+    ['en0', true],
+    ['en7', true]
+  ])
+  for (const adapter of state.adapters) {
+    expect(adapter).toMatchObject({
+      state: 'none',
+      state6: 'none',
+      link_in_bps: 0,
+      link_out_bps: 0,
+      relayed_in_bps: 0,
+      relayed_out_bps: 0,
+      active_flows: 0
+    })
+  }
+  expect(state.totals).toMatchObject({ link_in_bps: 0, link_out_bps: 0, active_flows: 0 })
+  expect(state.tun).toEqual({ name: null, open: false })
 })
 
 test('quit sends quit before the app exits, and a held quit still ends within 3s', async ({
@@ -384,5 +407,31 @@ tunTest(
       .toBe('off')
     expect(((await lychee.api.mergeState()) as MergeState).tun).toEqual({ name: null, open: false })
     await expect.poll(ids).toEqual(['wifi', 'utun5'])
+  }
+)
+
+tunTest(
+  "a macOS helper's utun stays out of the networks while merging is off, since the helper keeps it",
+  async ({ lychee, netd }) => {
+    // The default identity is a macOS helper (keep_adapter_on_off): its utun exists from startup
+    // and outlives `off` (spec 7.5, 8.3), so the name it reports has to stay hidden while off too.
+    await netd.start({ helperVersion: version })
+    const state = async (): Promise<MergeState> => (await lychee.api.mergeState()) as MergeState
+    const ids = async (): Promise<string[]> =>
+      ((await lychee.api.listInterfaces()) as NetworkInterfaceInfo[]).map((iface) => iface.id)
+    expect(await ids()).toEqual(['wifi', 'utun5'])
+
+    await lychee.api.setMerging(true)
+    await expect.poll(async () => (await state()).status).toBe('on')
+    await expect.poll(ids).toEqual(['wifi'])
+
+    // The state event that turns the status off is pushed at once, so the list reflects it now.
+    await lychee.api.setMerging(false)
+    await expect.poll(async () => (await state()).status).toBe('off')
+    expect(await state()).toMatchObject({
+      helperState: 'off',
+      tun: { name: 'utun5', open: true }
+    })
+    expect(await ids()).toEqual(['wifi'])
   }
 )

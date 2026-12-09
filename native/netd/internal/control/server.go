@@ -3,6 +3,7 @@ package control
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net"
 	"runtime"
@@ -140,7 +141,6 @@ type Server struct {
 
 	pendingQuit bool
 	stopped     bool
-	graceActive bool
 	preHello    int
 
 	shutOnce   sync.Once
@@ -216,14 +216,44 @@ func (s *Server) logf(level, format string, args ...any) {
 	s.emitLog(level, line)
 }
 
+// acceptLoop hands each connection to handleConn until the listener is
+// closed or the server shuts down. Any other Accept error is logged and
+// retried after a pause that starts at 50 ms and doubles up to 1 s, so one
+// failed accept cannot leave the helper unable to take the client's next
+// connection.
 func (s *Server) acceptLoop() {
 	ln := s.cfg.Listener
+	var delay time.Duration
 	for {
 		nc, err := ln.Accept()
-		if err != nil {
+		if err == nil {
+			delay = 0
+			go s.handleConn(nc)
+			continue
+		}
+		if errors.Is(err, net.ErrClosed) {
 			return
 		}
-		go s.handleConn(nc)
+		select {
+		case <-s.shutdown:
+			return
+		case <-s.done:
+			return
+		default:
+		}
+		delay = min(max(2*delay, 50*time.Millisecond), time.Second)
+		// logf would touch the session, which only runLoop may do. Write the
+		// line to stderr here and let runLoop pass it on through Log.
+		line := sprintfLine("accept failed: %v", err)
+		io.WriteString(s.cfg.Stderr, line+"\n")
+		s.Log("warn", line)
+		select {
+		case <-time.After(delay):
+		case <-s.shutdown:
+			return
+		case <-s.done:
+			return
+		}
 	}
 }
 
@@ -245,7 +275,11 @@ func (s *Server) handleConn(nc net.Conn) {
 
 	peer, err := s.cfg.PeerCheck(nc)
 	if err != nil {
-		s.logf("info", "peer rejected: %v", err)
+		// As in acceptLoop: this goroutine must not touch the session, so
+		// it writes the line to stderr and runLoop passes it on through Log.
+		line := sprintfLine("peer rejected: %v", err)
+		io.WriteString(s.cfg.Stderr, line+"\n")
+		s.Log("info", line)
 		nc.Close()
 		return
 	}
@@ -373,14 +407,16 @@ func (s *Server) handleCoreMsg(m any) {
 	case msgConnArrived:
 		s.preHello++
 		s.startupCh = nil
-		if s.graceActive {
-			s.graceCh = nil
-		}
+		s.graceCh = nil
 	case msgConnGone:
 		if s.preHello > 0 {
 			s.preHello--
 		}
-		if s.graceActive && s.session == nil && s.preHello == 0 {
+		// The arrival cancelled the startup or grace timer. With no session
+		// and no other connection left to say hello, the grace period starts
+		// again in full, also when no session has ever existed: otherwise a
+		// helper whose first client went before hello would never exit.
+		if s.session == nil && s.preHello == 0 && !s.quitting {
 			s.graceCh = s.clock.After(GracePeriod)
 		}
 	case msgClaim:
@@ -428,7 +464,6 @@ func (s *Server) onClaim(m msgClaim) {
 		s.preHello--
 	}
 	s.startupCh = nil
-	s.graceActive = false
 	s.graceCh = nil
 	go s.writer(sess)
 	go s.reader(sess)
@@ -453,11 +488,8 @@ func (s *Server) dropSession() {
 	s.closeSession()
 	s.statsCh = nil
 	s.stallCh = nil
-	if !s.quitting {
-		s.graceActive = true
-		if s.preHello == 0 {
-			s.graceCh = s.clock.After(GracePeriod)
-		}
+	if !s.quitting && s.preHello == 0 {
+		s.graceCh = s.clock.After(GracePeriod)
 	}
 }
 

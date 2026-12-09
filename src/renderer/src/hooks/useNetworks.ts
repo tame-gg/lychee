@@ -16,6 +16,11 @@ export function useNetworkEvents(): void {
 
 const USAGE_POLL_MS = 2000
 
+function sameUsage(current: Record<string, number>, next: Record<string, number>): boolean {
+  const keys = Object.keys(current)
+  return keys.length === Object.keys(next).length && keys.every((key) => current[key] === next[key])
+}
+
 /** What each network has received in its selected calendar period, by id, kept fresh while `active` (a screen that
  * shows data limits is open). */
 export function useNetworkUsage(active: boolean, revision = 0): Record<string, number> {
@@ -28,7 +33,10 @@ export function useNetworkUsage(active: boolean, revision = 0): Record<string, n
     const load = (): void => {
       void window.lychee
         .networkUsage()
-        .then((next) => !disposed && setUsage(next))
+        .then((next) => {
+          if (disposed) return
+          setUsage((current) => (sameUsage(current, next) ? current : next))
+        })
         .catch(() => {})
     }
     load()

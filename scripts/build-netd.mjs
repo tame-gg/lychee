@@ -1,16 +1,22 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { writeNotices } from './netd-notices.mjs'
+import { goEnv, pinnedToolchain } from './netd-toolchain.mjs'
 
 // Cross-compiles native/netd into build/netd/<electron-builder os>-<arch>/ for every packaged
 // target, with no cgo so the binaries carry no host dependency. The output directory names use
 // electron-builder's ${os}-${arch} vocabulary so extraResources can copy them directly (L-2).
+// Every output directory also gets THIRD-PARTY-NOTICES-netd.md, which ships as
+// resources/helper/THIRD-PARTY-NOTICES-netd.md. Every go command runs the Go release go.mod's
+// toolchain line names, exactly (netd-toolchain.mjs).
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const netdDir = join(root, 'native', 'netd')
 const outRoot = join(root, 'build', 'netd')
 const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+const NOTICES = 'THIRD-PARTY-NOTICES-netd.md'
 
 // Each target maps a Go GOOS/GOARCH to electron-builder's directory name.
 const targets = [
@@ -29,12 +35,39 @@ if (requested && !known.some((dir) => requested.has(dir))) {
 }
 const selected = requested ? targets.filter((t) => requested.has(t.dir)) : targets
 
+let toolchain
+try {
+  toolchain = pinnedToolchain()
+} catch (error) {
+  console.error(error instanceof Error ? error.message : error)
+  process.exit(1)
+}
+
+// The notices cover the modules linked on every target, so one file serves all of them. It is
+// generated once per run, before any build, and fails the run if a module ships no license.
+const notices = join(outRoot, NOTICES)
+try {
+  const modules = writeNotices(notices)
+  console.log(
+    `wrote build/netd/${NOTICES} (${modules.length} Go modules and the Go standard library)`
+  )
+} catch (error) {
+  console.error(error instanceof Error ? error.message : error)
+  process.exit(1)
+}
+
 for (const t of selected) {
   const outDir = join(outRoot, t.dir)
   mkdirSync(outDir, { recursive: true })
   const binary = t.goos === 'windows' ? 'lychee-netd.exe' : 'lychee-netd'
   const outPath = join(outDir, binary)
-  console.log(`building ${t.goos}/${t.goarch} -> build/netd/${t.dir}/${binary}`)
+  // The Windows helper is a GUI-subsystem program, so Windows never gives it a console window.
+  // A console build started by the scheduled task with the user's interactive token opens one,
+  // and closing that window kills the helper and stops merging. Its stdout and stderr still work
+  // through pipes and redirection, which is how Lychee reads `lychee-netd version`.
+  const ldflags = ['-s', '-w', `-X main.version=${version}`]
+  if (t.goos === 'windows') ldflags.push('-H', 'windowsgui')
+  console.log(`building ${t.goos}/${t.goarch} with ${toolchain} -> build/netd/${t.dir}/${binary}`)
   execFileSync(
     'go',
     [
@@ -42,17 +75,15 @@ for (const t of selected) {
       '-trimpath',
       '-buildvcs=false',
       '-ldflags',
-      `-s -w -X main.version=${version}`,
+      ldflags.join(' '),
       '-o',
       outPath,
       './cmd/lychee-netd'
     ],
-    {
-      cwd: netdDir,
-      stdio: 'inherit',
-      env: { ...process.env, CGO_ENABLED: '0', GOOS: t.goos, GOARCH: t.goarch }
-    }
+    { cwd: netdDir, stdio: 'inherit', env: goEnv({ GOOS: t.goos, GOARCH: t.goarch }) }
   )
+  checkBuiltWith(outPath)
+  copyFileSync(notices, join(outDir, NOTICES))
   if (t.dir === 'win-x64') {
     ensureWintun(outDir, requested !== null)
   }
@@ -68,6 +99,7 @@ if (!requested || requested.has('win-arm64')) {
     join(armDir, 'UNSUPPORTED'),
     'lychee-netd is not built for Windows arm64 yet; the Network page shows "Unsupported here".\n'
   )
+  copyFileSync(notices, join(armDir, NOTICES))
 }
 
 console.log('build-netd: done')
@@ -98,6 +130,23 @@ function hostTarget() {
     process.exit(1)
   }
   return `${os}-${arch}`
+}
+
+// GOTOOLCHAIN names the release, but Go takes a binary of that name on PATH on trust, so the Go
+// version is read back from the binary itself.
+function checkBuiltWith(binary) {
+  const out = execFileSync('go', ['version', binary], {
+    cwd: netdDir,
+    encoding: 'utf8',
+    env: goEnv()
+  })
+  const built = /:\s+(go\S+)$/.exec(out.trim())?.[1] ?? out.trim()
+  if (built !== toolchain) {
+    console.error(
+      `build-netd: ${binary} was built with ${built}, not ${toolchain} (native/netd/go.mod)`
+    )
+    process.exit(1)
+  }
 }
 
 function ensureWintun(outDir, required) {

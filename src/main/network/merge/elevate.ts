@@ -1,10 +1,35 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
-import { accessSync, constants, existsSync, readFileSync, rmSync, statSync } from 'node:fs'
+import {
+  accessSync,
+  constants,
+  existsSync,
+  lstatSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  type Stats
+} from 'node:fs'
+import { userInfo } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
+import { SELF_CONFLICT_MESSAGE } from '../../../shared/mergeMessages'
 import type { MergeStatus } from '../../../shared/types'
+import { needsStaging, stageHelper } from './linuxStage'
+import {
+  MAC_CONTROL,
+  MAC_HELPER,
+  MAC_HELPER_DIR,
+  MAC_LAUNCH_ARGS,
+  macAdminAppleScript,
+  macRemoveShellScript,
+  macSetupShellScript,
+  osascriptOutcome
+} from './macInstall'
 import { pipeServerIdentity, systemTool, windowsIdentity } from './windowsPipe'
+
+export { MAC_CONTROL, MAC_HELPER, MAC_HELPER_DIR } from './macInstall'
+export { SELF_CONFLICT_MESSAGE }
 
 const execFileAsync = promisify(execFile)
 
@@ -37,18 +62,49 @@ export interface LaunchedHelper {
   process: HelperProcess
   path: string
   verify?: () => Promise<void>
+  // The launch returned while its administrator prompt (pkexec's or UAC's) may still be up: the
+  // helper starts, and makes its control path, only once someone answers it.
+  prompting?: true
 }
 
 export interface FailedLaunch {
   kind: 'failed'
   status: LaunchFailure
   message: string
+  // Exit 4 from lychee-netd's own lock: the last session's helper is still in its grace period.
+  selfConflict?: boolean
 }
 
 export type LaunchResult = LaunchedHelper | FailedLaunch
+export type InstallResult = { kind: 'installed' } | FailedLaunch
+export type RemoveResult = { kind: 'removed' } | FailedLaunch
+
+export interface ExistingHelper {
+  path: string
+  verify?: () => Promise<void>
+  // Follows the helper found at `path` once it answered hello. Without it, adoptedHelper(pid).
+  watch?: (pid: number) => HelperProcess
+  // The launcher only connects to this helper and cannot start another in its place, so one of
+  // another version is reported out of date rather than replaced.
+  connectOnly?: boolean
+}
 
 export interface Launcher {
   launch(): Promise<LaunchResult>
+  install?(): Promise<InstallResult>
+  uninstall?(): Promise<RemoveResult>
+  existing?(): Promise<ExistingHelper[]>
+}
+
+export interface PlatformLauncher {
+  launch(binary: string, env: HelperEnvironment, log: (line: string) => void): Promise<LaunchResult>
+  install?(
+    binary: string,
+    env: HelperEnvironment,
+    log: (line: string) => void
+  ): Promise<InstallResult>
+  uninstall?(env: HelperEnvironment, log: (line: string) => void): Promise<RemoveResult>
+  existing?(env: HelperEnvironment): Promise<ExistingHelper[]>
 }
 
 export interface HelperEnvironment {
@@ -70,10 +126,7 @@ export interface HelperLocation {
 export const ADMIN_ACCOUNT_MESSAGE =
   'Combining connections system-wide needs an administrator account on this PC'
 export const ANOTHER_TOOL_MESSAGE = 'another connection-merging tool is running'
-export const MAC_HELPER_DIR = '/Library/PrivilegedHelperTools'
-export const MAC_HELPER = `${MAC_HELPER_DIR}/gg.tame.lychee.netd`
-export const MAC_CONTROL = '/var/run/lychee-netd/netd.sock'
-export const MAC_PROMPT = 'Lychee needs an administrator password to combine your connections.'
+export const WINDOWS_UNSUPPORTED_MESSAGE = 'combining connections is not available on Windows yet'
 export const PERMISSION_MESSAGE = 'permission to start the network helper was not given'
 export const LINUX_SYSTEM_HELPER = '/usr/lib/lychee/lychee-netd'
 export const LINUX_ROOT_CONTROL = '/run/lychee-netd/netd.sock'
@@ -81,8 +134,15 @@ export const PKEXEC_PATHS = ['/usr/bin/pkexec', '/run/wrappers/bin/pkexec']
 export const PIPE_PREFIX = '\\\\.\\pipe\\lychee-netd-'
 
 const EARLY_EXIT_MS = 1000
+const SOCKET_WAIT_MS = 5000
+const SOCKET_POLL_MS = 50
+const ADOPTED_POLL_MS = 500
 const STDERR_KEEP = 8192
 const MESSAGE_MAX = 200
+const OWN_LOCK = /lychee-netd is already running/
+const PKEXEC_ACCESS = /^Error accessing .*$/m
+const MAC_ARGV = [MAC_HELPER, ...MAC_LAUNCH_ARGS]
+const MAC_TRUSTED_PATHS = [MAC_HELPER, MAC_HELPER_DIR, '/Library', '/']
 
 const ELEVATE_SCRIPT = `
 $ErrorActionPreference = 'Stop'
@@ -173,54 +233,6 @@ export function helperLocation(env: HelperEnvironment): HelperLocation | FailedL
   }
 }
 
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`
-}
-
-export function appleScriptString(text: string): string {
-  return `"${text.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
-}
-
-export function macAdminShellScript(options: {
-  bundled: string
-  install: boolean
-  uid: number
-}): string {
-  const temp = `${MAC_HELPER}.tmp`
-  const steps = ['set -e']
-  if (options.install) {
-    steps.push(
-      `/bin/mkdir -p ${shellQuote(MAC_HELPER_DIR)}`,
-      `/usr/sbin/chown root:wheel ${shellQuote(MAC_HELPER_DIR)}`,
-      `/bin/chmod 755 ${shellQuote(MAC_HELPER_DIR)}`,
-      `/bin/cp ${shellQuote(options.bundled)} ${shellQuote(temp)}`,
-      `/usr/sbin/chown root:wheel ${shellQuote(temp)}`,
-      `/bin/chmod 755 ${shellQuote(temp)}`,
-      `/bin/mv -f ${shellQuote(temp)} ${shellQuote(MAC_HELPER)}`
-    )
-  }
-  steps.push(
-    `exec /usr/bin/env SUDO_UID=${Math.trunc(options.uid)} ${shellQuote(MAC_HELPER)} serve --control ${shellQuote(MAC_CONTROL)}`
-  )
-  return steps.join('; ')
-}
-
-export function macAdminAppleScript(shell: string): string {
-  return `do shell script ${appleScriptString(shell)} with administrator privileges with prompt ${appleScriptString(MAC_PROMPT)}`
-}
-
-const OSASCRIPT_ERROR = /execution error:\s*([\s\S]*?)\s*\((-?\d+)\)$/
-
-export function osascriptOutcome(
-  exit: HelperExit,
-  stderr: string
-): { exit: HelperExit; stderr: string } {
-  if (exit.code !== 1) return { exit, stderr }
-  const match = OSASCRIPT_ERROR.exec(stderr.trim())
-  if (!match) return { exit, stderr }
-  return { exit: { code: Number(match[2]), signal: null }, stderr: match[1] }
-}
-
 function lastLine(stderr: string): string {
   const lines = stderr
     .split(/\r?\n/)
@@ -230,17 +242,26 @@ function lastLine(stderr: string): string {
   return line.replace(/^error:\s*/i, '').slice(0, MESSAGE_MAX)
 }
 
+export interface ExitStatus {
+  status: LaunchFailure
+  message: string
+  selfConflict?: boolean
+}
+
 export function exitStatus(
   exit: HelperExit,
   stderr: string,
   platform: NodeJS.Platform
-): { status: LaunchFailure; message: string } {
+): ExitStatus {
   const line = lastLine(stderr)
   const text = (fallback: string): string => line || fallback
   switch (exit.code) {
     case 3:
       return { status: 'not_installed', message: text('the network helper refused to start') }
     case 4:
+      if (OWN_LOCK.test(line)) {
+        return { status: 'another_tool', message: SELF_CONFLICT_MESSAGE, selfConflict: true }
+      }
       return { status: 'another_tool', message: text(ANOTHER_TOOL_MESSAGE) }
     case 5:
       return {
@@ -252,7 +273,14 @@ export function exitStatus(
     case -128:
       return { status: 'needs_permission', message: PERMISSION_MESSAGE }
     case 126:
-    case 127:
+    case 127: {
+      // pkexec could not open the helper, so it never asked: asking again would not help.
+      const accessing = PKEXEC_ACCESS.exec(stderr)
+      if (accessing) {
+        return { status: 'unavailable', message: accessing[0].trim().slice(0, MESSAGE_MAX) }
+      }
+      return { status: 'needs_permission', message: text(PERMISSION_MESSAGE) }
+    }
     case 1223:
       return { status: 'needs_permission', message: text(PERMISSION_MESSAGE) }
     case 1:
@@ -347,36 +375,6 @@ class SpawnedHelper implements HelperProcess {
   }
 }
 
-class OsascriptHelper implements HelperProcess {
-  readonly exited: Promise<HelperExit>
-
-  constructor(private readonly inner: SpawnedHelper) {
-    this.exited = inner.exited.then((exit) => osascriptOutcome(exit, inner.stderr).exit)
-  }
-
-  get pid(): number | null {
-    return this.inner.pid
-  }
-
-  get exit(): HelperExit | null {
-    const exit = this.inner.exit
-    return exit ? osascriptOutcome(exit, this.inner.stderr).exit : null
-  }
-
-  get stderr(): string {
-    const exit = this.inner.exit
-    return exit ? osascriptOutcome(exit, this.inner.stderr).stderr : this.inner.stderr
-  }
-
-  exitWithin(ms: number): Promise<HelperExit | null> {
-    return Promise.race([this.exited, sleep(ms).then(() => null)])
-  }
-
-  kill(): void {
-    this.inner.kill()
-  }
-}
-
 function spawnHelper(
   command: string,
   args: string[],
@@ -414,18 +412,135 @@ async function reportedVersion(binary: string, env: NodeJS.ProcessEnv): Promise<
   }
 }
 
-function failed(status: LaunchFailure, message: string): FailedLaunch {
-  return { kind: 'failed', status, message }
+function failed(status: LaunchFailure, message: string, selfConflict = false): FailedLaunch {
+  return selfConflict
+    ? { kind: 'failed', status, message, selfConflict }
+    : { kind: 'failed', status, message }
+}
+
+function failedExit(exit: HelperExit, stderr: string, platform: NodeJS.Platform): FailedLaunch {
+  const { status, message, selfConflict } = exitStatus(exit, stderr, platform)
+  return failed(status, message, selfConflict)
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+export interface AdminOutcome {
+  code: number | null
+  stderr: string
+}
+
+interface ExecFailure {
+  code?: number | string
+  signal?: NodeJS.Signals | null
+  stderr?: string
+  message: string
+}
+
+async function osascriptAdmin(shellScript: string): Promise<AdminOutcome> {
+  try {
+    await execFileAsync('/usr/bin/osascript', ['-e', macAdminAppleScript(shellScript)])
+    return { code: 0, stderr: '' }
+  } catch (error) {
+    const failure = error as ExecFailure
+    if (typeof failure.code !== 'number') return { code: null, stderr: failure.message }
+    const outcome = osascriptOutcome(
+      { code: failure.code, signal: failure.signal ?? null },
+      String(failure.stderr ?? '')
+    )
+    return { code: outcome.exit.code, stderr: outcome.stderr }
+  }
+}
+
+function adminFailure(outcome: AdminOutcome, action: string): FailedLaunch | null {
+  if (outcome.code === 0) return null
+  if (outcome.code === -128) return failed('needs_permission', PERMISSION_MESSAGE)
+  return failed(
+    'unavailable',
+    lastLine(outcome.stderr) || `${action} failed with code ${outcome.code ?? 'none'}`
+  )
+}
+
+export type FileFacts = Pick<Stats, 'uid' | 'mode' | 'isFile' | 'isDirectory' | 'isSymbolicLink'>
+
+function macTrustProblem(lstat: (path: string) => FileFacts): string | null {
+  for (const path of MAC_TRUSTED_PATHS) {
+    let stats: FileFacts
+    try {
+      stats = lstat(path)
+    } catch {
+      return `${path} is missing`
+    }
+    if (stats.isSymbolicLink()) return `${path} is a symbolic link`
+    if (path === MAC_HELPER ? !stats.isFile() : !stats.isDirectory()) {
+      return `${path} is not a ${path === MAC_HELPER ? 'file' : 'directory'}`
+    }
+    if (stats.uid !== 0) return `${path} is not owned by root`
+    if ((stats.mode & 0o022) !== 0) return `${path} is writable by users other than root`
+  }
+  return null
+}
+
+function windowsDevelopment(env: HelperEnvironment): boolean {
+  return !env.packaged && env.env.LYCHEE_NETD_WINDOWS === '1'
+}
+
+function pipeOwnedBy(path: string, sid: string): () => Promise<void> {
+  return async () => {
+    const server = await pipeServerIdentity(path)
+    if (server.sid !== sid) {
+      throw new Error(`${path} belongs to another process (pid ${server.pid})`)
+    }
+  }
+}
+
+function socketIdentity(path: string): string | null {
+  try {
+    const stats = lstatSync(path)
+    return stats.isSocket() ? `${stats.dev}:${stats.ino}:${stats.ctimeMs}` : null
+  } catch {
+    return null
+  }
+}
+
+// A helper without capabilities exits 3 before it creates its socket. A slow start must not be
+// taken for a running helper, nor a socket left behind by a crashed one for a new socket.
+async function exitBeforeListening(
+  helper: SpawnedHelper,
+  path: string,
+  before: string | null
+): Promise<HelperExit | null> {
+  const deadline = Date.now() + SOCKET_WAIT_MS
+  for (;;) {
+    const exit = await helper.exitWithin(SOCKET_POLL_MS)
+    if (exit) return exit
+    const socket = socketIdentity(path)
+    if ((socket !== null && socket !== before) || Date.now() >= deadline) return null
+  }
 }
 
 export interface LauncherOptions {
   pkexec?: () => string | null
+  windows?: PlatformLauncher
+  runAsAdmin?: (shellScript: string) => Promise<AdminOutcome>
+  lstat?: (path: string) => FileFacts
+  succeeds?: (command: string, args: string[]) => Promise<boolean>
+  reportedVersion?: (binary: string) => Promise<string | null>
 }
 
 export class NativeLauncher implements Launcher {
+  readonly install?: () => Promise<InstallResult>
+  readonly uninstall?: () => Promise<RemoveResult>
   private readonly env: HelperEnvironment
   private readonly log: (line: string) => void
   private readonly pkexec: () => string | null
+  private readonly windows: PlatformLauncher | null
+  private readonly runAsAdmin: (shellScript: string) => Promise<AdminOutcome>
+  private readonly lstat: (path: string) => FileFacts
+  private readonly succeeds: (command: string, args: string[]) => Promise<boolean>
+  private readonly reportedVersion: (binary: string) => Promise<string | null>
 
   constructor(
     env: HelperEnvironment,
@@ -435,6 +550,19 @@ export class NativeLauncher implements Launcher {
     this.env = env
     this.log = log
     this.pkexec = options.pkexec ?? pkexecPath
+    this.windows = options.windows ?? null
+    this.runAsAdmin = options.runAsAdmin ?? osascriptAdmin
+    this.lstat = options.lstat ?? lstatSync
+    this.succeeds = options.succeeds ?? ((command, args) => succeeds(command, args, env.env))
+    this.reportedVersion = options.reportedVersion ?? ((binary) => reportedVersion(binary, env.env))
+    const windows = this.windows
+    if (env.platform === 'darwin') {
+      this.install = () => this.installDarwin()
+      this.uninstall = () => this.uninstallDarwin()
+    } else if (env.platform === 'win32' && windows) {
+      if (windows.install) this.install = () => this.installWindows(windows)
+      if (windows.uninstall) this.uninstall = () => this.uninstallWindows(windows)
+    }
   }
 
   async launch(): Promise<LaunchResult> {
@@ -444,14 +572,48 @@ export class NativeLauncher implements Launcher {
       case 'linux':
         return this.launchLinux(location.binary, location.bundled ?? null)
       case 'darwin':
-        return this.launchDarwin(location.bundled ?? location.binary)
+        return this.launchDarwin()
       case 'win32':
-        return this.launchWindows(location.binary)
+        if (this.windows) return this.windows.launch(location.binary, this.env, this.log)
+        // The UAC launch below runs the per-user, user-writable copy of the helper elevated.
+        // It stays a development path until Windows installs the helper where only
+        // administrators can write.
+        if (windowsDevelopment(this.env)) return this.launchWindows(location.binary)
+        return failed('unsupported', WINDOWS_UNSUPPORTED_MESSAGE)
       default:
         return failed(
           'unsupported',
           `combining connections is not available on ${this.env.platform}`
         )
+    }
+  }
+
+  async existing(): Promise<ExistingHelper[]> {
+    switch (this.env.platform) {
+      case 'darwin':
+        return [{ path: MAC_CONTROL }]
+      case 'linux': {
+        const runtimeDir = this.env.env.XDG_RUNTIME_DIR
+        const user =
+          runtimeDir && isAbsolute(runtimeDir)
+            ? [{ path: join(runtimeDir, 'lychee', 'netd.sock') }]
+            : []
+        return [...user, { path: LINUX_ROOT_CONTROL }]
+      }
+      case 'win32': {
+        if (this.windows) return (await this.windows.existing?.(this.env)) ?? []
+        if (!windowsDevelopment(this.env)) return []
+        try {
+          const identity = await windowsIdentity(this.env.env)
+          if (!identity.administrator) return []
+          const path = PIPE_PREFIX + identity.sid
+          return [{ path, verify: pipeOwnedBy(path, identity.sid) }]
+        } catch {
+          return []
+        }
+      }
+      default:
+        return []
     }
   }
 
@@ -462,14 +624,14 @@ export class NativeLauncher implements Launcher {
         `${LINUX_SYSTEM_HELPER} is not executable by this user (only the lychee group may run it); using ${chosen}`
       )
     }
-    const installed = await reportedVersion(binary, this.env.env)
+    const installed = await this.reportedVersion(binary)
     if (installed === null) {
       return failed('unavailable', `the network helper at ${binary} could not be run`)
     }
     if (installed !== this.env.version) {
       const fallback =
         binary !== bundled && bundled && existsSync(bundled)
-          ? await reportedVersion(bundled, this.env.env)
+          ? await this.reportedVersion(bundled)
           : null
       if (fallback !== this.env.version) {
         return failed(
@@ -483,57 +645,110 @@ export class NativeLauncher implements Launcher {
     const runtimeDir = this.env.env.XDG_RUNTIME_DIR
     if (runtimeDir && isAbsolute(runtimeDir)) {
       const path = join(runtimeDir, 'lychee', 'netd.sock')
+      const before = socketIdentity(path)
       const helper = spawnHelper(binary, ['serve', '--control', path], this.env.env, this.log)
-      const early = await helper.exitWithin(EARLY_EXIT_MS)
+      const early = await exitBeforeListening(helper, path, before)
       if (!early) return { kind: 'launched', process: helper, path }
-      if (early.code !== 3) {
-        const { status, message } = exitStatus(early, helper.stderr, 'linux')
-        return failed(status, message)
-      }
+      if (early.code !== 3) return failedExit(early, helper.stderr, 'linux')
     }
     const pkexec = this.pkexec()
     if (!pkexec) {
       return failed('not_installed', 'the network helper needs pkexec, which is not installed')
     }
+    let target = binary
+    if (needsStaging(binary, this.env.env)) {
+      try {
+        target = await stageHelper(binary, this.env.version, this.env.env, this.reportedVersion)
+      } catch (error) {
+        return failed(
+          'unavailable',
+          `could not copy the network helper out of the AppImage: ${describe(error)}`
+        )
+      }
+      this.log(`root cannot open ${binary}; running the copy at ${target}`)
+    }
     const path = LINUX_ROOT_CONTROL
-    const helper = spawnHelper(pkexec, [binary, 'serve', '--control', path], this.env.env, this.log)
+    const helper = spawnHelper(pkexec, [target, 'serve', '--control', path], this.env.env, this.log)
     const early = await helper.exitWithin(EARLY_EXIT_MS)
-    if (!early) return { kind: 'launched', process: helper, path }
+    if (!early) return { kind: 'launched', process: helper, path, prompting: true }
     if (helper.spawnError?.code === 'ENOENT') {
       return failed('not_installed', 'the network helper needs pkexec, which is not installed')
     }
-    const { status, message } = exitStatus(early, helper.stderr, 'linux')
-    return failed(status, message)
+    return failedExit(early, helper.stderr, 'linux')
   }
 
-  private async launchDarwin(bundled: string): Promise<LaunchResult> {
-    const args = [MAC_HELPER, 'serve', '--control', MAC_CONTROL]
-    const installed = await reportedVersion(MAC_HELPER, this.env.env)
-    const current = installed === this.env.version
-    if (current && (await succeeds('/usr/bin/sudo', ['-n', '-l', ...args], this.env.env))) {
-      const helper = spawnHelper('/usr/bin/sudo', ['-n', ...args], this.env.env, this.log)
-      const early = await helper.exitWithin(EARLY_EXIT_MS)
-      if (!early) return { kind: 'launched', process: helper, path: MAC_CONTROL }
-      const { status, message } = exitStatus(early, helper.stderr, 'darwin')
-      return failed(status, message)
+  private async launchDarwin(): Promise<LaunchResult> {
+    const problem = macTrustProblem(this.lstat)
+    if (problem) {
+      this.log(`the network helper is not set up: ${problem}`)
+      return failed('not_installed', 'the network helper is not set up')
     }
-    const uid = this.env.uid
-    if (uid === undefined) {
-      return failed('unavailable', 'cannot tell which user may use the network helper')
+    const installed = await this.reportedVersion(MAC_HELPER)
+    if (installed === null) {
+      return failed('not_installed', `the network helper at ${MAC_HELPER} could not be run`)
     }
-    if (!current) {
-      this.log(
-        `installing the network helper ${this.env.version} over ${installed ?? 'none'} at ${MAC_HELPER}`
+    if (installed !== this.env.version) {
+      return failed(
+        'out_of_date',
+        `the installed network helper is version ${installed}, Lychee is ${this.env.version}`
       )
     }
-    const script = macAdminAppleScript(macAdminShellScript({ bundled, install: !current, uid }))
-    const helper = new OsascriptHelper(
-      spawnHelper('/usr/bin/osascript', ['-e', script], this.env.env, this.log)
-    )
+    if (!(await this.ruleAccepted())) {
+      return failed('not_installed', 'the network helper is not set up for this user')
+    }
+    const helper = spawnHelper('/usr/bin/sudo', ['-n', ...MAC_ARGV], this.env.env, this.log)
     const early = await helper.exitWithin(EARLY_EXIT_MS)
     if (!early) return { kind: 'launched', process: helper, path: MAC_CONTROL }
-    const { status, message } = exitStatus(early, helper.stderr, 'darwin')
-    return failed(status, message)
+    return failedExit(early, helper.stderr, 'darwin')
+  }
+
+  private ruleAccepted(): Promise<boolean> {
+    return this.succeeds('/usr/bin/sudo', ['-n', '-l', ...MAC_ARGV])
+  }
+
+  private async installDarwin(): Promise<InstallResult> {
+    const location = helperLocation(this.env)
+    if ('kind' in location) return location
+    let script: string
+    try {
+      script = macSetupShellScript({
+        user: userInfo().username,
+        bundled: location.bundled ?? location.binary
+      })
+    } catch (error) {
+      return failed('unavailable', `cannot set up the network helper: ${describe(error)}`)
+    }
+    this.log(`setting up the network helper ${this.env.version} at ${MAC_HELPER}`)
+    const refused = adminFailure(await this.runAsAdmin(script), 'setting up the network helper')
+    if (refused) return refused
+    if (!(await this.ruleAccepted())) {
+      return failed(
+        'unavailable',
+        'the network helper was set up, but sudo does not accept its rule (does /etc/sudoers include /etc/sudoers.d?)'
+      )
+    }
+    return { kind: 'installed' }
+  }
+
+  private async uninstallDarwin(): Promise<RemoveResult> {
+    this.log(`removing the network helper at ${MAC_HELPER} and its sudoers rule`)
+    const refused = adminFailure(
+      await this.runAsAdmin(macRemoveShellScript()),
+      'removing the network helper'
+    )
+    return refused ?? { kind: 'removed' }
+  }
+
+  private async installWindows(windows: PlatformLauncher): Promise<InstallResult> {
+    const location = helperLocation(this.env)
+    if ('kind' in location) return location
+    if (!windows.install) return failed('unsupported', WINDOWS_UNSUPPORTED_MESSAGE)
+    return windows.install(location.binary, this.env, this.log)
+  }
+
+  private async uninstallWindows(windows: PlatformLauncher): Promise<RemoveResult> {
+    if (!windows.uninstall) return failed('unsupported', WINDOWS_UNSUPPORTED_MESSAGE)
+    return windows.uninstall(this.env, this.log)
   }
 
   private async launchWindows(binary: string): Promise<LaunchResult> {
@@ -562,21 +777,50 @@ export class NativeLauncher implements Launcher {
       { pidFromStdout: true }
     )
     const early = await helper.exitWithin(EARLY_EXIT_MS)
-    if (early) {
-      const { status, message } = exitStatus(early, helper.stderr, 'win32')
-      return failed(status, message)
-    }
-    const expected = identity.sid
+    if (early) return failedExit(early, helper.stderr, 'win32')
     return {
       kind: 'launched',
       process: helper,
       path,
-      verify: async () => {
-        const server = await pipeServerIdentity(path)
-        if (server.sid !== expected) {
-          throw new Error(`${path} belongs to another process (pid ${server.pid})`)
-        }
-      }
+      verify: pipeOwnedBy(path, identity.sid),
+      prompting: true
+    }
+  }
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH'
+  }
+}
+
+// A helper that an earlier Lychee session started and this one reconnected to (spec 10.3). EPERM
+// from the probe means a live root process.
+export function adoptedHelper(pid: number): HelperProcess {
+  const trackable = Number.isSafeInteger(pid) && pid > 0
+  let exit: HelperExit | null = null
+  const exited = new Promise<HelperExit>((resolve) => {
+    if (!trackable) return
+    const timer = setInterval(() => {
+      if (processAlive(pid)) return
+      clearInterval(timer)
+      exit = { code: null, signal: null }
+      resolve(exit)
+    }, ADOPTED_POLL_MS)
+    timer.unref()
+  })
+  return {
+    pid: trackable ? pid : null,
+    get exit() {
+      return exit
+    },
+    exited,
+    stderr: '',
+    kill() {
+      // A root helper stops only through `quit` (spec 10.6), or by itself once nobody is connected.
     }
   }
 }
@@ -662,6 +906,8 @@ export function connectOnlyLauncher(path: string): Launcher {
       kind: 'launched',
       path,
       process: watchedHelper(path)
-    })
+    }),
+    // The helper found there is the one launch() would watch, exit report included.
+    existing: async () => [{ path, watch: () => watchedHelper(path), connectOnly: true }]
   }
 }
