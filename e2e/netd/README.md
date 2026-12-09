@@ -51,9 +51,10 @@ pid 5120, instance `3f9c2a7e…`, uid 501, capabilities `link_counters`+`keep_ad
 
 The `tun` the fake reports follows the real helper. With `keep_adapter_on_off` (the macOS default)
 and capture available, the utun (`utun5`) is open from startup, stays open through `off`, an
-automatic pause and the `state` event that `quit` sends, and only a failed `on` or the exit removes
-it. Without that capability (pass `capabilities: ['link_counters']` and `tunName: 'lychee-netd'` for
-a Linux or Windows helper) the adapter exists only while merging is on.
+automatic pause and the `state` event that `quit` sends, and only a failed `on` (an automatic
+resume included) or the exit removes it. Without that capability (pass
+`capabilities: ['link_counters']` and `tunName: 'lychee-netd'` for a Linux or Windows helper) the
+adapter exists only while merging is on.
 
 ## The clock
 
@@ -189,14 +190,18 @@ LYCHEE_E2E_REAL_NETD=1 LYCHEE_E2E_REAL_NETD_UPLINKS=2 npx playwright test e2e/ne
 
 On Linux, `pkexec` is replaced by a shim that runs the helper through `sudo` with `PKEXEC_UID` set,
 as `pkexec` would, and `XDG_RUNTIME_DIR` points at a private temporary folder. The tests cover the
-`pkexec` launch, `kill -9` of the helper while merging (which must leave the source-address rules
-behind) followed by Repair network (whose new helper removes them as it starts), capability mode (a
-`setcap` copy like the one the deb and rpm install), the AppImage's copy staged outside its FUSE
-mount, and a second controller that reattaches to the same helper process and instance after the
-first one "died": its connection and the read end of the helper's stderr pipe are closed together,
-as when Lychee is killed, and the helper must still be running. On macOS the one-time setup runs through
-`sudo` instead of the administrator prompt; the tests cover the setup, the `sudo -n` launch, a setup
-started by the switch, reattaching, and the removal. The first test on each system also checks that
-merging carries traffic: with two or more usable uplinks autopause must arm and every uplink must
-take new flows during parallel downloads; with one (a CI runner) autopause must hold, and the test
-notes that the two-uplink check did not run.
+`pkexec` launch; `kill -9` of the helper while merging (which must leave the source-address rules
+behind) followed by Repair network with the switch off (whose new helper removes them as it starts)
+and a second Repair network, whose `cleanup` must remove a rule of the helper's own shape that the
+test adds meanwhile; capability mode (a `setcap` copy like the one the deb and rpm install); and the
+AppImage's copy staged outside its FUSE mount. On macOS the one-time setup runs through `sudo`
+instead of the administrator prompt; the tests cover the setup, the `sudo -n` launch, a setup
+started by the switch and the removal. On both systems two tests let a Lychee "die": its connection
+and the read end of the helper's stderr pipe are closed together, as when Lychee is killed. In one,
+the helper must still be running and a second controller must reattach to the same helper process
+and instance; in the other nobody comes back, and the helper must exit 0 by itself when its grace
+period ends, leaving no adapter, capture route or (on Linux) policy rule. Neither kills a real
+Lychee, so the manual crash check of spec 12.7 still applies. The first test on each system also
+checks that merging carries traffic: with two or more usable uplinks autopause must arm and every
+uplink must take new flows during parallel downloads; with one (a CI runner) autopause must hold,
+and the test notes that the two-uplink check did not run.
