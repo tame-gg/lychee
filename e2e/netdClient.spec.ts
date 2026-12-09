@@ -74,7 +74,7 @@ async function session(
 
 // The answer to the first request, hello, for a server the test writes by hand.
 const RAW_HELLO =
-  '{"id":1,"ok":true,"result":{"protocol":1,"helper_version":"0.2.0","os":"linux","arch":"amd64","pid":1,"instance":"00000000000000000000000000000000","session":1,"auth":{"model":"unix_peer_uid","privilege":"root","authorized_uid":1},"capabilities":[],"limits":{},"capture":{"available":true,"error":null}}}'
+  '{"id":1,"ok":true,"result":{"protocol":1,"helper_version":"netd-5a1c7e3f9b20","os":"linux","arch":"amd64","pid":1,"instance":"00000000000000000000000000000000","session":1,"auth":{"model":"unix_peer_uid","privilege":"root","authorized_uid":1},"capabilities":[],"limits":{},"capture":{"available":true,"error":null}}}'
 
 async function rawServer(
   serve: (socket: Socket) => void
@@ -131,7 +131,7 @@ test('Appendix B: the client sends the exact request frames and understands the 
   const hello = await client.handshake()
   expect(hello).toMatchObject({
     protocol: 1,
-    helper_version: '0.2.0',
+    helper_version: 'netd-5a1c7e3f9b20',
     instance: '3f9c2a7e5b1d4c6a8e0f1a2b3c4d5e6f',
     session: 1,
     limits: { grace_ms: 10000, max_in_flight: 16 }
@@ -201,7 +201,7 @@ test('Appendix B: the client sends the exact request frames and understands the 
   const expected: Expected[] = [
     {
       exact:
-        '{"id":1,"ok":true,"result":{"protocol":1,"helper_version":"0.2.0","os":"darwin","arch":"arm64","pid":5120,"instance":"3f9c2a7e5b1d4c6a8e0f1a2b3c4d5e6f","session":1,"auth":{"model":"unix_peer_uid","privilege":"root","authorized_uid":501},"capabilities":["link_counters","keep_adapter_on_off"],"limits":{"max_frame":65536,"max_in_flight":16,"hello_timeout_ms":5000,"grace_ms":10000,"startup_timeout_ms":30000,"stats_interval_ms":{"min":250,"max":5000,"default":1000},"weight":{"min":0.05,"max":100}},"capture":{"available":true,"error":null}}}'
+        '{"id":1,"ok":true,"result":{"protocol":1,"helper_version":"netd-5a1c7e3f9b20","os":"darwin","arch":"arm64","pid":5120,"instance":"3f9c2a7e5b1d4c6a8e0f1a2b3c4d5e6f","session":1,"auth":{"model":"unix_peer_uid","privilege":"root","authorized_uid":501},"capabilities":["link_counters","keep_adapter_on_off"],"limits":{"max_frame":65536,"max_in_flight":16,"hello_timeout_ms":5000,"grace_ms":10000,"startup_timeout_ms":30000,"stats_interval_ms":{"min":250,"max":5000,"default":1000},"weight":{"min":0.05,"max":100}},"capture":{"available":true,"error":null}}}'
     },
     {
       exact:
@@ -554,7 +554,7 @@ test.describe('framing', () => {
     try {
       const client = await NetdClient.connect({ path: server.path, clientVersion: CLIENT_VERSION })
       const result = await client.handshake()
-      expect(result.helper_version).toBe('0.2.0')
+      expect(result.helper_version).toBe('netd-5a1c7e3f9b20')
       expect(client.limits.max_in_flight).toBe(16)
       expect(client.closed).toBe(false)
     } finally {
