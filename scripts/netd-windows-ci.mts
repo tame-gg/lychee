@@ -65,6 +65,7 @@ const {
   sha256File,
   systemTool,
   windowsHelperLayout,
+  taskXmlLeaves,
   windowsTaskXmlProblem
 } = await import('../src/main/network/merge/windowsInstall.ts')
 
@@ -190,7 +191,8 @@ async function installs(binary: string, sid: string, layout: Layout): Promise<st
   const registered = queryTask(layout)
   if (registered === null) throw new Error(`the task ${layout.task} is not registered`)
   console.log(`      the task as Windows exports it:\n${registered}`)
-  if (/LogonTrigger|<Triggers/.test(registered)) {
+  // Windows writes an empty <Triggers />; a trigger is an element inside it.
+  if (taskXmlLeaves(registered).some((line) => line.startsWith('Task/Triggers/'))) {
     throw new Error('the registered task has a trigger')
   }
   const problem = windowsTaskXmlProblem(registered, layoutTaskXml(layout, sid), layout.task)
