@@ -717,18 +717,31 @@ export class MergeController {
   // Sends set_autopause through `send`. Turning autopause off while the helper has paused itself
   // leaves merging off (spec 7.8), and only `on` starts it again. With the switch on, combining
   // is what the user asked for, so `on` follows, and the status reads starting, not off, until
-  // it is answered. The state is read before the request, whose own state event reads off.
+  // it is answered. The helper's own pause sends its state event only once merging is off, so a
+  // request sent while the helper still read on may be answered after that pause: on counts as
+  // well as paused_auto, and what decides is that the helper reads off once the request is
+  // answered. That is the client's last state event, which for the request's own change comes
+  // before its answer (spec 4.4); this.helperState may by then hold an older status result.
   private async setAutopause(
     client: NetdClient,
     enabled: boolean,
     send: () => Promise<void>
   ): Promise<void> {
-    const resume = !enabled && this.settings.enabled && this.helperState?.state === 'paused_auto'
-    if (!resume) return send()
+    const before = client.lastState?.state
+    const mayPause = before === 'paused_auto' || before === 'on'
+    if (enabled || !this.settings.enabled || !mayPause) return send()
     this.pendingOn++
     try {
       await send()
-      if (this.settings.enabled && this.session() === client && !this.shuttingDown) {
+      // The switch went off, or Pause by itself back on, while the request was answered: then
+      // `on` is no longer what the user asks for.
+      if (
+        client.lastState?.state === 'off' &&
+        this.settings.enabled &&
+        !this.settings.autoPause &&
+        this.session() === client &&
+        !this.shuttingDown
+      ) {
         this.log('autopause turned off while paused: turning merging on')
         await this.turnOn(client)
       }

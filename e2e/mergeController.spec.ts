@@ -784,6 +784,60 @@ test.describe('options', () => {
     expect(seen).toEqual(['set_autopause', 'on', 'set_autopause', 'set_autopause'])
     expect(fake.view.state).toBe('on')
   })
+
+  test('Pause by itself turned off just as the helper pauses itself combines again', async ({
+    make,
+    netd
+  }) => {
+    const h = make()
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    const fake = h.launcher.fake
+    const seen = requests(h)
+    // The helper is busy answering a status request, so set_autopause waits behind it, as it
+    // would behind the helper's own pause.
+    const status = fake.holdNext('status')
+    fake.setSkipped([])
+    netd.clock.advance(1000)
+    await fake.nextRequest('status')
+    const from = h.pushes.length
+    const setting = h.controller.setOptions({ autoPause: false })
+    // Once the pending promise callbacks have run, Lychee has read the helper as on and sent
+    // set_autopause.
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(h.controller.state().helperState).toBe('on')
+    // The helper pauses itself before it gets to set_autopause, which then leaves it off
+    // rather than paused.
+    expect(fake.autoPause()).toBe(true)
+    status.release()
+    await setting
+    expect(seen).toEqual(['status', 'set_autopause', 'on'])
+    expect(fake.view).toMatchObject({ state: 'on', autopause: 'disabled' })
+    expect(h.status()).toBe('on')
+    expect(h.pushes.slice(from).map((push) => push.status)).not.toContain('off')
+  })
+
+  test('Pause by itself turned off and back on while paused stays paused', async ({ make }) => {
+    const h = make()
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    const fake = h.launcher.fake
+    expect(fake.autoPause()).toBe(true)
+    await expect.poll(() => h.status()).toBe('paused_auto')
+    const seen = requests(h)
+    // The second change is saved before the first is answered, and its set_autopause goes out
+    // only after set_ipv6 is answered, so the helper reads off when the first one is answered.
+    await Promise.all([
+      h.controller.setOptions({ autoPause: false }),
+      h.controller.setOptions({ ipv6: 'off', autoPause: true })
+    ])
+    expect(seen).toEqual(['set_autopause', 'set_ipv6', 'set_autopause'])
+    expect(fake.view).toMatchObject({ state: 'paused_auto', autopause: 'waiting' })
+    expect(h.controller.state()).toMatchObject({
+      status: 'paused_auto',
+      settings: { enabled: true, autoPause: true, ipv6: 'off' }
+    })
+  })
 })
 
 test.describe('reconnect', () => {
