@@ -554,16 +554,24 @@ test.describe('Linux', () => {
     // Repair network is available only with the switch off, so it goes off first, as the user
     // would turn it.
     await controller.setMerging(false)
+    const repairMark = lab.lines.length
     await controller.repair()
     expect(session.launcher.calls, 'Repair network started a new helper').toBe(2)
-    await expect
-      .poll(
-        () => lab.lines.some((line) => /cleanup: removed ip -[46] rule pref 3270[01] /.test(line)),
-        {
-          message: 'the repairing helper logs the rules it removed as it started'
-        }
-      )
-      .toBe(true)
+    // What the startup cleanup removes is logged to stderr only, which the launcher reads, and
+    // before the control socket exists, so before the controller logs its session ready. The
+    // lines of a `cleanup` command come later: after session ready, as Repair network sends it
+    // only then. Lines from before Repair network, such as the first helper's, are left out.
+    const repairLines = lab.lines.slice(repairMark)
+    const repairLog = repairLines.join('\n')
+    const ready = repairLines.findIndex((line) => line.includes(' controller: session ready ('))
+    const removed = repairLines.findIndex((line) =>
+      / launcher: cleanup: removed ip -[46] rule pref 3270[01] /.test(line)
+    )
+    expect(ready, `the repairing session is ready; ${repairLog}`).not.toBe(-1)
+    expect(removed, `the repairing helper removes the rules; ${repairLog}`).not.toBe(-1)
+    expect(removed, `the repairing helper removes them as it starts; ${repairLog}`).toBeLessThan(
+      ready
+    )
     expect(await policyRules(), 'policy rules left after Repair network').toEqual([])
     expect(await captureRoutes(), 'capture routes left after Repair network').toEqual([])
     expect(await adapterExists(LINUX_TUN)).toBe(false)
