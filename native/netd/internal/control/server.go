@@ -141,7 +141,6 @@ type Server struct {
 
 	pendingQuit bool
 	stopped     bool
-	graceActive bool
 	preHello    int
 
 	shutOnce   sync.Once
@@ -408,14 +407,16 @@ func (s *Server) handleCoreMsg(m any) {
 	case msgConnArrived:
 		s.preHello++
 		s.startupCh = nil
-		if s.graceActive {
-			s.graceCh = nil
-		}
+		s.graceCh = nil
 	case msgConnGone:
 		if s.preHello > 0 {
 			s.preHello--
 		}
-		if s.graceActive && s.session == nil && s.preHello == 0 {
+		// The arrival cancelled the startup or grace timer. With no session
+		// and no other connection left to say hello, the grace period starts
+		// again in full, also when no session has ever existed: otherwise a
+		// helper whose first client went before hello would never exit.
+		if s.session == nil && s.preHello == 0 && !s.quitting {
 			s.graceCh = s.clock.After(GracePeriod)
 		}
 	case msgClaim:
@@ -463,7 +464,6 @@ func (s *Server) onClaim(m msgClaim) {
 		s.preHello--
 	}
 	s.startupCh = nil
-	s.graceActive = false
 	s.graceCh = nil
 	go s.writer(sess)
 	go s.reader(sess)
@@ -488,11 +488,8 @@ func (s *Server) dropSession() {
 	s.closeSession()
 	s.statsCh = nil
 	s.stallCh = nil
-	if !s.quitting {
-		s.graceActive = true
-		if s.preHello == 0 {
-			s.graceCh = s.clock.After(GracePeriod)
-		}
+	if !s.quitting && s.preHello == 0 {
+		s.graceCh = s.clock.After(GracePeriod)
 	}
 }
 
