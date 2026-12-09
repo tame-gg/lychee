@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, win32 } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { helperOutOfDateMessage } from '../../../shared/mergeMessages'
 import {
   ADMIN_ACCOUNT_MESSAGE,
   PERMISSION_MESSAGE,
@@ -1305,7 +1306,7 @@ export class WindowsLauncher implements PlatformLauncher {
     const expected = await this.expectedHashes(binary, env)
     if ('kind' in expected) return expected
     const layout = windowsHelperLayout(env.env, identity.sid)
-    log(`setting up the network helper ${env.version} in ${layout.dir}`)
+    log(`setting up the network helper ${env.helperVersion} in ${layout.dir}`)
     const outcome = await this.runElevated(
       (resultPath) =>
         windowsInstallScript({
@@ -1529,8 +1530,8 @@ export class WindowsLauncher implements PlatformLauncher {
       timeoutMs: TOOL_TIMEOUT_MS
     })
     const installed = /lychee-netd\s+(\S+)/.exec(outcome.stdout.toString('utf8'))?.[1]
-    if (outcome.code === 0 && installed && installed !== env.version) {
-      return `the installed network helper is version ${installed}, Lychee is ${env.version}`
+    if (outcome.code === 0 && installed && installed !== env.helperVersion) {
+      return helperOutOfDateMessage(installed, env.helperVersion, 'installed')
     }
     return 'the installed network helper does not match this version of Lychee'
   }

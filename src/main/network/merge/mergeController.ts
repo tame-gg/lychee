@@ -1,7 +1,11 @@
 import { lstat } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { limitExcludeReason, type NetworkLimitFact } from '../../../shared/mergeLimits'
-import { OTHER_USER_MESSAGE, TAILSCALE_EXIT_NODE_MESSAGE } from '../../../shared/mergeMessages'
+import {
+  OTHER_USER_MESSAGE,
+  TAILSCALE_EXIT_NODE_MESSAGE,
+  helperOutOfDateMessage
+} from '../../../shared/mergeMessages'
 import {
   DEFAULT_MERGE_SETTINGS,
   validAdapterName,
@@ -80,7 +84,10 @@ export const DEFAULT_MERGE_TIMING: MergeTiming = {
 
 export interface MergeControllerOptions {
   launcher: Launcher
+  // Lychee's own version, which hello sends as client_version.
   version: string
+  // The only helper_version this Lychee accepts: the helper it was built with (__NETD_VERSION__).
+  helperVersion: string
   settings: MergeSettingsStore
   push: (state: MergeState) => void
   log?: (line: string) => void
@@ -170,10 +177,6 @@ function describe(error: unknown): string {
 
 function failed(status: FailedLaunch['status'], message: string): FailedLaunch {
   return { kind: 'failed', status, message }
-}
-
-function outOfDate(helperVersion: string, version: string): string {
-  return `the network helper is version ${helperVersion}, Lychee is ${version}`
 }
 
 // The pipe exists but has no free instance yet, or was between instances (spec 2.4): try again.
@@ -910,16 +913,16 @@ export class MergeController {
       this.log(`not reattaching to the network helper at ${path}: ${describe(error)}`)
       return { kind: 'none', seen: 'listening' }
     }
-    if (hello.helper_version !== this.options.version) {
+    if (hello.helper_version !== this.options.helperVersion) {
       if (candidate.connectOnly) {
-        // No helper of Lychee's version can be started in its place, so this one is reported
-        // out of date and told to quit, as establish() does.
+        // No helper of the version this Lychee needs can be started in its place, so this one is
+        // reported out of date and told to quit, as establish() does.
         await client.quit(this.timing.quitTimeoutMs)
-        const message = outOfDate(hello.helper_version, this.options.version)
+        const message = helperOutOfDateMessage(hello.helper_version, this.options.helperVersion)
         return { kind: 'refused', failure: failed('out_of_date', message) }
       }
       this.log(
-        `the running network helper (pid ${hello.pid}) is version ${hello.helper_version}, Lychee is ${this.options.version}; telling it to quit`
+        `the running network helper (pid ${hello.pid}) is version ${hello.helper_version}; this Lychee needs ${this.options.helperVersion}; telling it to quit`
       )
       await client.quit(this.timing.quitTimeoutMs)
       const gone = await this.waitGone(
@@ -1271,8 +1274,11 @@ export class MergeController {
         }
         return { kind: 'fatal' }
       }
-      if (hello.helper_version !== this.options.version) {
-        this.setStatus('out_of_date', outOfDate(hello.helper_version, this.options.version))
+      if (hello.helper_version !== this.options.helperVersion) {
+        this.setStatus(
+          'out_of_date',
+          helperOutOfDateMessage(hello.helper_version, this.options.helperVersion)
+        )
         const closed = await client.quit(this.timing.quitTimeoutMs)
         // Only a process this controller launched is killed: a helper it did not start may be
         // a different process from the launched one, or root, which a kill cannot reach.

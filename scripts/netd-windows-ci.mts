@@ -32,6 +32,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import type { HelperEnvironment, LaunchedHelper } from '../src/main/network/merge/elevate.ts'
 import type { NetdClient as Client } from '../src/main/network/merge/netdClient.ts'
+import { netdVersion } from './netd-version.mjs'
 
 // Lychee's sources import each other without file extensions, as the bundler allows; Node needs
 // the .ts spelled out.
@@ -76,6 +77,8 @@ const built = join(root, 'build', 'netd', 'win-x64')
 const version = (
   JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { version: string }
 ).version
+// The version build-netd.mjs stamped into the helper, which Lychee built from this tree requires.
+const helperVersion = netdVersion(root) as string
 const account = 'lycheeci'
 const probeDir = join(process.env.PUBLIC ?? 'C:\\Users\\Public', 'lychee-netd-ci')
 const FILTERED_TIMEOUT_MS = 180_000
@@ -96,7 +99,7 @@ function environment(): HelperEnvironment {
   return {
     platform: 'win32',
     arch: 'x64',
-    version,
+    helperVersion,
     packaged: false,
     resourcesPath: join(root, 'resources'),
     appRoot: root,
@@ -284,7 +287,7 @@ function standardAccount(layout: Layout, hash: string): void {
   if (report.hash !== hash) {
     throw new Error(`${account} cannot hash the helper: ${String(report.hash)}`)
   }
-  if (report.version !== `lychee-netd ${version}`) {
+  if (report.version !== `lychee-netd ${helperVersion}`) {
     throw new Error(`${account} cannot run lychee-netd version: ${String(report.version)}`)
   }
   if (report.serve !== 6) {
@@ -443,7 +446,9 @@ async function filteredMain(out: string): Promise<void> {
     if (first.process.pid === null) throw new Error('verify did not find the helper pid')
     doing('hello')
     const hello = await client.handshake()
-    if (hello.helper_version !== version) throw new Error(`helper_version ${hello.helper_version}`)
+    if (hello.helper_version !== helperVersion) {
+      throw new Error(`helper_version ${hello.helper_version}`)
+    }
     const auth = hello.auth as { model: string; authorized_sid?: string }
     if (auth.model !== 'windows_pipe_sid' || auth.authorized_sid !== identity.sid) {
       throw new Error(`auth ${JSON.stringify(hello.auth)}`)

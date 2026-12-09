@@ -73,7 +73,7 @@ function environment(overrides: Partial<HelperEnvironment> = {}): HelperEnvironm
   return {
     platform: 'win32',
     arch: 'x64',
-    version: '0.1.3',
+    helperVersion: 'netd-0123456789ab',
     packaged: true,
     resourcesPath: RESOURCES,
     appRoot: `${RESOURCES}\\app.asar`,
@@ -118,7 +118,7 @@ class FakeWindows {
   registered: string | null = null
   acl: Record<string, { owner: string; aces: FakeAce[] }> = {}
   run: TaskRun = { state: 'Ready', lastResult: 0x41303, lastRunMs: 0 }
-  installedVersion = '0.1.3'
+  installedVersion = 'netd-0123456789ab'
   readonly calls: string[] = []
   readonly elevated: string[] = []
   elevateCode: number | null = 0
@@ -513,11 +513,12 @@ test.describe('the Windows launcher', () => {
     const write = (line: string): void => void log.push(line)
 
     windows.installedExe = 'c'.repeat(64)
-    windows.installedVersion = '0.1.2'
+    windows.installedVersion = 'netd-a1b2c3d4e5f6'
     expect(await launcher.launch(BUNDLED, environment(), write)).toEqual({
       kind: 'failed',
       status: 'out_of_date',
-      message: 'the installed network helper is version 0.1.2, Lychee is 0.1.3'
+      message:
+        'the installed network helper is version netd-a1b2c3d4e5f6; this Lychee needs netd-0123456789ab'
     })
     windows.installedExe = EXE_HASH
 

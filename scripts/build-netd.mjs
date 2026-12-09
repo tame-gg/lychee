@@ -1,21 +1,24 @@
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { writeNotices } from './netd-notices.mjs'
 import { goEnv, pinnedToolchain } from './netd-toolchain.mjs'
+import { netdBuildArgs, netdVersion } from './netd-version.mjs'
 
 // Cross-compiles native/netd into build/netd/<electron-builder os>-<arch>/ for every packaged
 // target, with no cgo so the binaries carry no host dependency. The output directory names use
 // electron-builder's ${os}-${arch} vocabulary so extraResources can copy them directly (L-2).
 // Every output directory also gets THIRD-PARTY-NOTICES-netd.md, which ships as
 // resources/helper/THIRD-PARTY-NOTICES-netd.md. Every go command runs the Go release go.mod's
-// toolchain line names, exactly (netd-toolchain.mjs).
+// toolchain line names, exactly (netd-toolchain.mjs). Every helper is stamped with the version
+// netd-version.mjs computes from the helper's source, the one Lychee is built to require, and is
+// built with the arguments that file holds.
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const netdDir = join(root, 'native', 'netd')
 const outRoot = join(root, 'build', 'netd')
-const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+const version = netdVersion()
 const NOTICES = 'THIRD-PARTY-NOTICES-netd.md'
 
 // Each target maps a Go GOOS/GOARCH to electron-builder's directory name.
@@ -61,27 +64,14 @@ for (const t of selected) {
   mkdirSync(outDir, { recursive: true })
   const binary = t.goos === 'windows' ? 'lychee-netd.exe' : 'lychee-netd'
   const outPath = join(outDir, binary)
-  // The Windows helper is a GUI-subsystem program, so Windows never gives it a console window.
-  // A console build started by the scheduled task with the user's interactive token opens one,
-  // and closing that window kills the helper and stops merging. Its stdout and stderr still work
-  // through pipes and redirection, which is how Lychee reads `lychee-netd version`.
-  const ldflags = ['-s', '-w', `-X main.version=${version}`]
-  if (t.goos === 'windows') ldflags.push('-H', 'windowsgui')
-  console.log(`building ${t.goos}/${t.goarch} with ${toolchain} -> build/netd/${t.dir}/${binary}`)
-  execFileSync(
-    'go',
-    [
-      'build',
-      '-trimpath',
-      '-buildvcs=false',
-      '-ldflags',
-      ldflags.join(' '),
-      '-o',
-      outPath,
-      './cmd/lychee-netd'
-    ],
-    { cwd: netdDir, stdio: 'inherit', env: goEnv({ GOOS: t.goos, GOARCH: t.goarch }) }
+  console.log(
+    `building ${t.goos}/${t.goarch} ${version} with ${toolchain} -> build/netd/${t.dir}/${binary}`
   )
+  execFileSync('go', netdBuildArgs(t.goos, outPath, version), {
+    cwd: netdDir,
+    stdio: 'inherit',
+    env: goEnv({ GOOS: t.goos, GOARCH: t.goarch })
+  })
   checkBuiltWith(outPath)
   copyFileSync(notices, join(outDir, NOTICES))
   if (t.dir === 'win-x64') {

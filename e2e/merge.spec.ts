@@ -7,6 +7,7 @@ import { mergeTests } from '@playwright/test'
 import type { MergeState, NetworkInterfaceInfo } from '../src/shared/types'
 import { test as appTest, expect } from './fixtures'
 import { test as netdTest } from './netd/harness'
+import { HELPER_VERSION } from './netd/helperVersion'
 
 const { version } = JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf8')) as {
   version: string
@@ -24,7 +25,7 @@ const test = mergeTests(appTest, netdTest).extend<{ appEnv: Record<string, strin
 const settle = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
 test('merging is off by default and the helper is never contacted', async ({ lychee, netd }) => {
-  const fake = await netd.start({ helperVersion: version })
+  const fake = await netd.start({ helperVersion: HELPER_VERSION })
   const state = (await lychee.api.mergeState()) as MergeState
   expect(state).toMatchObject({ status: 'off', settings: { enabled: false }, helper: null })
   await settle(500)
@@ -35,12 +36,12 @@ test('turning merging on through window.lychee drives the helper, reports its st
   lychee,
   netd
 }) => {
-  const fake = await netd.start({ helperVersion: version })
+  const fake = await netd.start({ helperVersion: HELPER_VERSION })
 
   await lychee.api.setMerging(true)
   await expect.poll(async () => ((await lychee.api.mergeState()) as MergeState).status).toBe('on')
   const on = (await lychee.api.mergeState()) as MergeState
-  expect(on.helper).toMatchObject({ version, pid: 5120 })
+  expect(on.helper).toMatchObject({ version: HELPER_VERSION, pid: 5120 })
   expect(on.adapters.map((adapter) => adapter.name)).toEqual(['en0', 'en7'])
   expect(on.tun).toEqual({ name: 'utun5', open: true })
   expect(fake.view).toMatchObject({ state: 'on', session: 1, subscriptionMs: 1000 })
@@ -73,14 +74,14 @@ test('with merging enabled, the app starts the helper at launch, applies its set
   lychee,
   netd
 }) => {
-  const first = await netd.start({ helperVersion: version })
+  const first = await netd.start({ helperVersion: HELPER_VERSION })
   await lychee.api.setMerging(true)
   await lychee.api.setMergeNetwork('en7', false)
   await expect.poll(async () => ((await lychee.api.mergeState()) as MergeState).status).toBe('on')
   await lychee.quit()
   expect((await first.exited).code).toBe(0)
 
-  const second = await netd.start({ helperVersion: version })
+  const second = await netd.start({ helperVersion: HELPER_VERSION })
   await lychee.launch()
   await expect
     .poll(async () => ((await lychee.api.mergeState()) as MergeState).status, { timeout: 15000 })
@@ -107,7 +108,7 @@ test('a helper that vanishes is reported as stopped, with the history kept', asy
   lychee,
   netd
 }) => {
-  const fake = await netd.start({ helperVersion: version })
+  const fake = await netd.start({ helperVersion: HELPER_VERSION })
   await lychee.api.setMerging(true)
   await expect.poll(async () => ((await lychee.api.mergeState()) as MergeState).status).toBe('on')
   netd.clock.advance(1000)
@@ -137,7 +138,7 @@ test('a dropped session reconnects within the grace period and merging stays on'
   lychee,
   netd
 }) => {
-  const fake = await netd.start({ helperVersion: version })
+  const fake = await netd.start({ helperVersion: HELPER_VERSION })
   await lychee.api.setMerging(true)
   await expect.poll(async () => ((await lychee.api.mergeState()) as MergeState).status).toBe('on')
   const instance = ((await lychee.api.mergeState()) as MergeState).helper?.instance
@@ -157,7 +158,7 @@ test('a helper that exits with a code is stopped, with that code mapped and the 
     process.platform === 'win32',
     'the exit report is a file beside the Unix socket; a Windows control channel is a named pipe'
   )
-  const fake = await netd.start({ helperVersion: version })
+  const fake = await netd.start({ helperVersion: HELPER_VERSION })
   await lychee.api.setMerging(true)
   await expect.poll(async () => ((await lychee.api.mergeState()) as MergeState).status).toBe('on')
   netd.clock.advance(1000)
@@ -200,7 +201,7 @@ test('quit sends quit before the app exits, and a held quit still ends within 3s
   lychee,
   netd
 }) => {
-  const fake = await netd.start({ helperVersion: version })
+  const fake = await netd.start({ helperVersion: HELPER_VERSION })
   await lychee.api.setMerging(true)
   await expect.poll(async () => ((await lychee.api.mergeState()) as MergeState).status).toBe('on')
   const logsDir = await lychee.evaluateMain(({ app }) => app.getPath('userData'), null)
@@ -218,7 +219,7 @@ test('quit sends quit before the app exits, and a held quit still ends within 3s
   expect(log.indexOf('quit: sending')).toBeGreaterThanOrEqual(0)
   expect(log.indexOf('quit: acknowledged')).toBeGreaterThan(log.indexOf('quit: sending'))
 
-  const again = await netd.start({ helperVersion: version })
+  const again = await netd.start({ helperVersion: HELPER_VERSION })
   await lychee.launch()
   await lychee.api.setMerging(true)
   await expect.poll(async () => ((await lychee.api.mergeState()) as MergeState).status).toBe('on')
@@ -232,7 +233,7 @@ test('closing the last window while merging keeps Lychee and the helper until th
   lychee,
   netd
 }) => {
-  const fake = await netd.start({ helperVersion: version })
+  const fake = await netd.start({ helperVersion: HELPER_VERSION })
   await lychee.api.setMerging(true)
   await expect.poll(async () => ((await lychee.api.mergeState()) as MergeState).status).toBe('on')
   await lychee.evaluateMain(({ BrowserWindow }) => {
@@ -284,7 +285,7 @@ test('closing the last window while merging keeps Lychee and the helper until th
     readFileSync(join(lychee.dirs.userData, 'app-settings.json'), 'utf8')
   ) as { merge: { enabled: boolean } }
   expect(saved.merge.enabled).toBe(false)
-  const next = await netd.start({ helperVersion: version })
+  const next = await netd.start({ helperVersion: HELPER_VERSION })
   await lychee.launch()
   await settle(500)
   const restarted = (await lychee.api.mergeState()) as MergeState
@@ -311,7 +312,7 @@ test('the netd log and diagnostics export redact home paths and skip payload dum
   lychee,
   netd
 }) => {
-  const fake = await netd.start({ helperVersion: version })
+  const fake = await netd.start({ helperVersion: HELPER_VERSION })
   await lychee.api.setMerging(true)
   await expect.poll(async () => ((await lychee.api.mergeState()) as MergeState).status).toBe('on')
   const home = homedir()
@@ -379,7 +380,7 @@ test('the netd log and diagnostics export redact home paths and skip payload dum
     status: { status: string; history?: unknown; adapters: unknown[] }
   }
   expect(doc.lycheeVersion).toBe(version)
-  expect(doc.helperVersion).toBe(version)
+  expect(doc.helperVersion).toBe(HELPER_VERSION)
   expect(doc.os.platform).toBe(process.platform)
   expect(doc.os.arch).toBe(process.arch)
   expect(doc.mergeSettings.enabled).toBe(true)
@@ -391,7 +392,7 @@ test('the netd log and diagnostics export redact home paths and skip payload dum
 tunTest(
   "the helper's TUN adapter is never one of the networks: by its name, its addresses, or the name the helper reports",
   async ({ lychee, netd }) => {
-    await netd.start({ helperVersion: version, capabilities: ['link_counters'] })
+    await netd.start({ helperVersion: HELPER_VERSION, capabilities: ['link_counters'] })
     const ids = async (): Promise<string[]> =>
       ((await lychee.api.listInterfaces()) as NetworkInterfaceInfo[]).map((iface) => iface.id)
     expect(await ids()).toEqual(['wifi', 'utun5'])
@@ -418,7 +419,7 @@ tunTest(
   async ({ lychee, netd }) => {
     // The default identity is a macOS helper (keep_adapter_on_off): its utun exists from startup
     // and outlives `off` (spec 7.5, 8.3), so the name it reports has to stay hidden while off too.
-    await netd.start({ helperVersion: version })
+    await netd.start({ helperVersion: HELPER_VERSION })
     const state = async (): Promise<MergeState> => (await lychee.api.mergeState()) as MergeState
     const ids = async (): Promise<string[]> =>
       ((await lychee.api.listInterfaces()) as NetworkInterfaceInfo[]).map((iface) => iface.id)
