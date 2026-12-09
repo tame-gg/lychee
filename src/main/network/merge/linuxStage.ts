@@ -95,6 +95,18 @@ function stagingDirectories(env: NodeJS.ProcessEnv): string[] {
   return dirs
 }
 
+// Whether someone other than root and this user could rename or delete what a directory holds, and
+// so swap the staged copy for another file after it was checked: pkexec opens the path again once
+// the password has been typed. Group write lets every member of a shared group do that, as write for
+// others lets everyone, unless the sticky bit limits renames to an entry's owner. Group write on a
+// root-owned directory is allowed when the group is 0, which normally holds only root, as
+// RootOnlyRunDir allows for the macOS helper.
+export function othersCanReplace(stats: { mode: number; uid: number; gid: number }): boolean {
+  if ((stats.mode & 0o1000) !== 0) return false
+  if ((stats.mode & 0o002) !== 0) return true
+  return (stats.mode & 0o020) !== 0 && !(stats.uid === 0 && stats.gid === 0)
+}
+
 async function makeDirectoryChain(dir: string, uid: number): Promise<void> {
   // Created one part at a time, never through a link, so no other user can swap a part of the path.
   let path = '/'
@@ -113,9 +125,7 @@ async function makeDirectoryChain(dir: string, uid: number): Promise<void> {
     if (stats.isSymbolicLink()) throw new Error(`${path} is a symbolic link`)
     if (!stats.isDirectory()) throw new Error(`${path} is not a directory`)
     if (stats.uid !== 0 && stats.uid !== uid) throw new Error(`${path} belongs to another user`)
-    if ((stats.mode & 0o002) !== 0 && (stats.mode & 0o1000) === 0) {
-      throw new Error(`${path} is writable by every user`)
-    }
+    if (othersCanReplace(stats)) throw new Error(`${path} is writable by other users`)
   }
 }
 
