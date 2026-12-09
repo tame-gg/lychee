@@ -1216,8 +1216,9 @@ export class MergeController {
   }
 
   // Stops a launch whose prompt is still up. Ending pkexec takes its polkit prompt down, since
-  // polkit cancels the request of a caller that has gone. A UAC prompt may stay up, and a helper
-  // started from it later exits when its startup timeout runs out (spec 10.2).
+  // polkit cancels the request of a caller that has gone. A UAC prompt may stay up. A helper
+  // started from it later exits when its startup timeout runs out (spec 10.2), unless the switch
+  // goes on again before then and adopt() reattaches to it.
   private endPrompt(helper: HelperProcess, failure: FailedLaunch | null): null {
     helper.kill()
     // The process ends a moment later. A start asked for before then launches anew.
