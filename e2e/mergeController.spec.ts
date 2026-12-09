@@ -22,6 +22,7 @@ import {
   BUSY_MESSAGE,
   MergeController,
   NO_ADAPTERS_MESSAGE,
+  REPAIR_SWITCHED_ON_MESSAGE,
   STOPPED_MESSAGE,
   type MergeTiming
 } from '../src/main/network/merge/mergeController'
@@ -688,13 +689,40 @@ test.describe('options', () => {
     expect(h.controller.state().settings).toMatchObject({ ipv6: 'off', excluded: ['en7'] })
   })
 
-  test('repair runs cleanup only while off', async ({ make }) => {
+  test('repair asks for the switch off first, then runs cleanup', async ({ make }) => {
     const h = make()
     await h.controller.start()
     await h.controller.setMerging(true)
-    await expect(h.controller.repair()).rejects.toThrow('cleanup is only allowed while off')
+    const seen = requests(h)
+    await expect(h.controller.repair()).rejects.toThrow(REPAIR_SWITCHED_ON_MESSAGE)
+    expect(seen).toEqual([])
     await h.controller.setMerging(false)
     await expect(h.controller.repair()).resolves.toBeUndefined()
+    expect(seen).toEqual(['off', 'cleanup'])
+  })
+
+  test('after a crash with the switch on, repair starts no helper until the switch is off', async ({
+    make
+  }) => {
+    const h = make()
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    h.launcher.fake.crash()
+    await expect.poll(() => h.status()).toBe('stopped')
+    // A helper started for the repair would stay off while the switch reads on.
+    await expect(h.controller.repair()).rejects.toThrow(REPAIR_SWITCHED_ON_MESSAGE)
+    expect(h.launcher.calls).toBe(1)
+    expect(h.controller.state()).toMatchObject({
+      status: 'stopped',
+      helper: null,
+      settings: { enabled: true }
+    })
+
+    await h.controller.setMerging(false)
+    await h.controller.repair()
+    expect(h.launcher.calls).toBe(2)
+    expect(h.launcher.fake.view.state).toBe('off')
+    expect(h.controller.state()).toMatchObject({ status: 'off', settings: { enabled: false } })
   })
 
   test('turning Pause by itself off while paused combines again', async ({ make }) => {

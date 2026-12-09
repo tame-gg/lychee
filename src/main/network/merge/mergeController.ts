@@ -86,6 +86,7 @@ export const NO_ADAPTERS_MESSAGE = 'No network connection is available to combin
 export const STOPPED_MESSAGE = 'Helper stopped unexpectedly'
 export const RECONNECTING_MESSAGE = 'Reconnecting to the network helper'
 export const BUSY_MESSAGE = 'Another Lychee is already using the network helper'
+export const REPAIR_SWITCHED_ON_MESSAGE = 'Switch Combine connections off first'
 
 function sameMergeSnapshot(before: MergeState, after: MergeState): boolean {
   const view = (state: MergeState): MergeState => ({ ...state, stateSince: null })
@@ -395,7 +396,12 @@ export class MergeController {
     await this.send(client, 'set_weight', { adapter: id, weight })
   }
 
+  // Runs the helper's cleanup of what a crash left behind, only with the switch off. Cleanup runs
+  // only while the helper is off (spec 7.13), so a helper started for it stays off, which is
+  // right for a switch that reads off and wrong for one that reads on. With the switch on, Restart
+  // helper is the page's way to start a helper again.
   async repair(): Promise<void> {
+    if (this.settings.enabled) throw new Error(REPAIR_SWITCHED_ON_MESSAGE)
     const client = await this.ensureSession()
     if (!client) throw new Error(this.message ?? 'The network helper is not available')
     try {

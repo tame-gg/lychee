@@ -457,8 +457,11 @@ helperTest(
     const fake = await netd.start({ helperVersion: version, sampler })
     const page = lychee.page
     await openNetworkPage(page)
+    const repair = page.getByRole('button', { name: 'Repair network settings' })
+    await expect(repair).toBeEnabled()
     await page.getByRole('switch', { name: 'Combine connections' }).click()
     await expect(statusWord(page)).toHaveText('Merging')
+    await expect(repair).toBeDisabled()
     netd.clock.advance(1000)
     const table = page.getByRole('table', { name: 'Connections' })
     const en0 = table.getByRole('row', { name: 'en0' })
@@ -489,6 +492,9 @@ helperTest(
     const alert = page.getByRole('alert')
     await expect(alert).toContainText('Use Restart helper to start it again.')
     await expect(page.getByRole('switch', { name: 'Combine connections' })).toBeChecked()
+    // With the switch on, Restart helper is the way back: a helper started to repair would stay
+    // off while the switch reads on.
+    await expect(repair).toBeDisabled()
     await idle()
 
     const again = await netd.start({ helperVersion: version, sampler })
@@ -657,6 +663,10 @@ for (const { outcome, word, role, hint, detail, on, timeout } of OUTCOMES) {
       if (detail) await expect(box).toContainText(detail)
       if (on) await expect(toggle).toBeChecked()
       else await expect(toggle).not.toBeChecked()
+      // Repair is only for combining switched off.
+      if (on) {
+        await expect(page.getByRole('button', { name: 'Repair network settings' })).toBeDisabled()
+      }
       // Restart is offered for a helper that stopped or cannot be reached, with the switch on.
       await expect(box.getByRole('button', { name: 'Restart helper' })).toHaveCount(
         outcome === 'stopped' || outcome === 'unavailable' ? 1 : 0
