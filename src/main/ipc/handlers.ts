@@ -123,7 +123,6 @@ function handle<K extends keyof IpcContract>(
 }
 
 const DESTINATION_CHECK_MS = 300
-const HELPER_PROMPT_MS = 180_000
 
 async function freeSpace(dir: string): Promise<number | null> {
   try {
@@ -176,7 +175,6 @@ export function registerIpcHandlers(
         ),
     version: app.getVersion(),
     readTailscaleStatus: recordedTailscaleStatus(testKnobs.tailscaleStatus),
-    timing: testKnobs.netdControlPath ? undefined : { connectTimeoutMs: HELPER_PROMPT_MS },
     settings: {
       load: async () => (await loadSettings()).merge ?? DEFAULT_MERGE_SETTINGS,
       save: (settings) => saveSettings({ merge: settings })
