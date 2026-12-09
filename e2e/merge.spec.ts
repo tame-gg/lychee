@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -354,7 +354,10 @@ test('the netd log and diagnostics export redact home paths and skip payload dum
     item.click()
   }, null)
   const zipPath = join(lychee.dirs.userData, 'diagnostics.zip')
-  await expect.poll(() => readFileSync(zipPath).length).toBeGreaterThan(0)
+  // The export writes the zip after the dialog resolves; a poll that throws ENOENT would stop here.
+  await expect
+    .poll(() => (existsSync(zipPath) ? readFileSync(zipPath).length : 0))
+    .toBeGreaterThan(0)
 
   await lychee.page
     .getByRole('navigation', { name: 'Download categories' })
