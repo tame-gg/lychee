@@ -97,6 +97,8 @@ import {
 const BUILD_TIMEOUT_MS = 10 * 60_000
 const SETTLE_TIMEOUT_MS = 45_000
 const STOP_TIMEOUT_MS = 10_000
+// How long a helper whose client went away without quit keeps serving (spec 10.3).
+const HELPER_GRACE_MS = 10_000
 const PARALLEL_DOWNLOADS = 8
 const DOWNLOAD_SECONDS = 20
 const MIN_UPLINKS = Math.max(1, Number(process.env.LYCHEE_E2E_REAL_NETD_UPLINKS ?? '1') || 1)
@@ -258,6 +260,53 @@ async function checkStopped(session: Session, pid: number, adapter: string): Pro
   expect(await httpStatus(), 'HTTPS with the helper gone').toBe('200')
 }
 
+// The launched process exited 0, as the helper does after its shutdown sequence (spec 10.4): sudo
+// and pkexec pass on the helper's exit, and a helper killed by a signal, such as SIGPIPE from a
+// stderr nobody reads, shows that signal here instead.
+async function checkExitedCleanly(session: Session): Promise<void> {
+  for (const { process: launched } of session.launcher.launched) {
+    const exit = launched.exit ?? (await within(launched.exited, STOP_TIMEOUT_MS))
+    expect(exit, `exit of the launched process ${launched.pid ?? '?'}`).toEqual({
+      code: 0,
+      signal: null
+    })
+  }
+}
+
+// Lychee dies without sending quit while it merges: its control connections and its end of the
+// helper's stderr pipe close together. The helper sees the connection drop, logs it to that
+// stderr and starts its grace period. It must still be running a second later.
+async function lycheeDies(
+  lab: Lab,
+  session: Session,
+  link: ReturnType<typeof severable>,
+  pid: number
+): Promise<void> {
+  link.sever(session.launcher.launched)
+  await expect.poll(() => session.controller.state().status).toBe('reconnecting')
+  await sleep(1000)
+  expect(
+    processGone(pid),
+    `helper ${pid} outlives the Lychee that launched it; ${lab.lines.slice(-10).join('\n')}`
+  ).toBe(false)
+}
+
+// A controller as a Lychee that is about to die makes one. A dead Lychee never stops its helper,
+// so this controller keeps trying to reconnect for longer than the test runs: it must not end the
+// helper by giving up on it.
+function doomedSession(
+  lab: Lab,
+  name: string,
+  launcher: NativeLauncher
+): { session: Session; link: ReturnType<typeof severable> } {
+  const link = severable()
+  const session = lab.session(name, launcher, {
+    connect: link.connect,
+    timing: { graceMs: 120_000 }
+  })
+  return { session, link }
+}
+
 // A Lychee that dies without sending quit leaves its helper serving through its grace period (spec
 // 10.3). The next Lychee, with the switch saved on, reattaches to that helper: no launch, so no
 // prompt, and the same instance.
@@ -266,13 +315,7 @@ async function checkReattach(
   makeLauncher: () => NativeLauncher,
   controlPath: string
 ): Promise<void> {
-  const link = severable()
-  // A dead Lychee never stops its helper, so the first controller keeps trying to reconnect for
-  // longer than the test runs.
-  const first = lab.session('first', makeLauncher(), {
-    connect: link.connect,
-    timing: { graceMs: 120_000 }
-  })
+  const { session: first, link } = doomedSession(lab, 'first', makeLauncher())
   await first.controller.start()
   await first.controller.setMerging(true)
   const on = first.controller.state()
@@ -280,11 +323,9 @@ async function checkReattach(
   expect(first.launcher.launched).toHaveLength(1)
   const pid = helperPid(lab, on)
   const instance = on.helper?.instance
-  link.sever()
-  await expect.poll(() => first.controller.state().status).toBe('reconnecting')
-  // The helper sees the connection drop and starts its grace period. Until it has, it would
-  // answer a new hello with busy.
-  await sleep(1000)
+  expect(instance, lab.explain(on)).toBeTruthy()
+  // Until the helper has started its grace period, it would answer a new hello with busy.
+  await lycheeDies(lab, first, link, pid)
 
   const second = lab.session('second', makeLauncher(), { settings: { enabled: true } })
   await second.controller.start()
@@ -303,9 +344,45 @@ async function checkReattach(
   await expect
     .poll(() => processGone(pid), { message: `helper ${pid} exits`, timeout: STOP_TIMEOUT_MS })
     .toBe(true)
+  await checkExitedCleanly(first)
   await expect
     .poll(() => captureRoutes(), { message: 'capture routes left', timeout: STOP_TIMEOUT_MS })
     .toEqual([])
+}
+
+// A Lychee that dies and is not started again leaves its helper to finish its grace period, run
+// its shutdown sequence and exit 0 by itself (spec 10.3 rule 5): its adapter and routes go, and on
+// Linux its policy rules, which only that sequence or a later helper removes.
+async function checkGraceShutdown(lab: Lab, makeLauncher: () => NativeLauncher): Promise<void> {
+  const { session, link } = doomedSession(lab, 'lychee', makeLauncher())
+  await session.controller.start()
+  await session.controller.setMerging(true)
+  const on = session.controller.state()
+  expect(on.status, lab.explain(on)).toBe('on')
+  expect(session.launcher.launched).toHaveLength(1)
+  const pid = helperPid(lab, on)
+  const tun = tunName(lab, on)
+  await expect.poll(() => routesVia(tun)).toEqual(expect.arrayContaining(CAPTURE_ROUTES))
+  if (process.platform === 'linux') {
+    expect(await policyRules(), 'policy rules while merging').not.toEqual([])
+  }
+
+  await lycheeDies(lab, session, link, pid)
+  await expect
+    .poll(() => processGone(pid), {
+      message: `helper ${pid} exits once its grace period is over`,
+      timeout: HELPER_GRACE_MS + STOP_TIMEOUT_MS
+    })
+    .toBe(true)
+  await checkExitedCleanly(session)
+  await expect
+    .poll(() => adapterExists(tun), { message: `${tun} is removed`, timeout: STOP_TIMEOUT_MS })
+    .toBe(false)
+  expect(await captureRoutes(), 'capture routes left after the grace period').toEqual([])
+  if (process.platform === 'linux') {
+    expect(await policyRules(), 'policy rules left after the grace period').toEqual([])
+  }
+  expect(await httpStatus(), 'HTTPS with the helper gone').toBe('200')
 }
 
 function sha256(path: string): string {
@@ -612,6 +689,12 @@ test.describe('Linux', () => {
   }) => {
     await checkReattach(lab, () => pkexecLauncher(lab), LINUX_ROOT_CONTROL)
   })
+
+  test('a helper whose Lychee died shuts down by itself when its grace period ends', async ({
+    lab
+  }) => {
+    await checkGraceShutdown(lab, () => pkexecLauncher(lab))
+  })
 })
 
 test.describe('macOS', () => {
@@ -727,6 +810,13 @@ test.describe('macOS', () => {
     // Nothing is installed, so turning the switch on runs the setup step first, as in the app.
     await checkReattach(lab, () => macLauncher(lab), MAC_CONTROL)
     expect(lab.logged('first: setting up the network helper'), lab.lines.join('\n')).toBe(true)
+    await uninstall(macLauncher(lab))
+  })
+
+  test('a helper whose Lychee died shuts down by itself when its grace period ends', async ({
+    lab
+  }) => {
+    await checkGraceShutdown(lab, () => macLauncher(lab))
     await uninstall(macLauncher(lab))
   })
 })
