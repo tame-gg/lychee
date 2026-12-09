@@ -6,17 +6,19 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { STDLIB_HEADING, noticeHeadings, noticeModules, writeNotices } from './netd-notices.mjs'
+import { goEnv, pinnedToolchain } from './netd-toolchain.mjs'
 
 const netdDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'native', 'netd')
 
-// writeNotices needs the source of every module the helper links, on every target. Skip where Go
-// is missing or cannot fetch them, such as offline with a cold module cache, or with a local Go
-// older than go.mod's and GOTOOLCHAIN=local.
+// writeNotices needs the source of every module the helper links, on every target, and the Go
+// release go.mod pins. Skip where Go is missing or cannot fetch them, such as offline with a cold
+// module cache.
 function skipReason(): string | false {
   if (spawnSync('go', ['version']).status !== 0) return 'go is not installed'
   const download = spawnSync('go', ['mod', 'download'], {
     cwd: netdDir,
     encoding: 'utf8',
+    env: goEnv(),
     timeout: 120_000
   })
   if (download.status !== 0) {
@@ -52,6 +54,10 @@ test(
         )
       }
       assert.ok(headings.includes(STDLIB_HEADING), 'no heading for the Go standard library')
+      assert.ok(
+        text.includes(`Built with ${pinnedToolchain()}.`),
+        'the standard library section names the pinned Go release'
+      )
       assert.ok(!headings.some((heading) => heading.startsWith('fyne.io/systray')))
       for (const linked of modules) assert.ok(headings.includes(linked), `no heading for ${linked}`)
       // gVisor is Apache-2.0, tun2socks MIT and the Go standard library BSD-3-Clause.

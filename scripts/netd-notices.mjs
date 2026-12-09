@@ -9,12 +9,15 @@ import {
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { goEnv, pinnedToolchain } from './netd-toolchain.mjs'
 
 // Generates THIRD-PARTY-NOTICES-netd.md: the license texts, and any NOTICE files, of the Go modules
 // linked into lychee-netd, plus the license of the Go standard library and runtime, which every Go
 // binary links statically. The module list comes from the packages the helper actually imports on
 // each target, not from go.mod's module graph: gVisor's go.mod alone names about 150 modules that
 // netstack never imports. build-netd.mjs runs this on every build, so the file matches the binaries.
+// Every go command here runs the release go.mod's toolchain line pins, as the build's do
+// (netd-toolchain.mjs), so the standard library section names the Go that built the helper.
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const netdDir = join(root, 'native', 'netd')
@@ -159,12 +162,19 @@ function netMergeSection() {
 }
 
 function stdlibSection() {
-  const [goroot, goversion] = go(['env', 'GOROOT', 'GOVERSION']).trim().split('\n')
+  const [goroot, goversion] = go(['env', 'GOROOT', 'GOVERSION'])
+    .trim()
+    .split('\n')
+    .map((line) => line.trim())
+  const pinned = pinnedToolchain()
+  if (goversion !== pinned) {
+    throw new Error(`netd-notices: go reports ${goversion}, not ${pinned} (native/netd/go.mod)`)
+  }
   return [
     `## ${STDLIB_HEADING}`,
-    `Built with ${goversion.trim()}.`,
+    `Built with ${goversion}.`,
     '### LICENSE',
-    fenced(goLicense(goroot.trim()))
+    fenced(goLicense(goroot))
   ].join('\n\n')
 }
 
@@ -210,7 +220,7 @@ function go(args, env = {}) {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     maxBuffer: 64 * 1024 * 1024,
-    env: { ...process.env, CGO_ENABLED: '0', ...env }
+    env: goEnv(env)
   })
 }
 
