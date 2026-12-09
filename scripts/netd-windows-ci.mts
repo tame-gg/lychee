@@ -273,7 +273,9 @@ function standardAccount(layout: Layout, hash: string): void {
   )
   const report = JSON.parse(output.replace(/^\uFEFF/, '')) as Record<string, unknown>
   console.log(`      as ${account}: ${JSON.stringify(report)}`)
-  if (report.files !== [...WINDOWS_HELPER_FILES].sort().join(',')) {
+  // PowerShell sorts by culture (wintun.dll before wintun-LICENSE.txt), so sort both sides here.
+  const seen = String(report.files).split(',').sort().join(',')
+  if (seen !== [...WINDOWS_HELPER_FILES].sort().join(',')) {
     throw new Error(`${account} sees ${String(report.files)} in ${layout.dir}`)
   }
   if (String(report.owner).startsWith('error:')) {
