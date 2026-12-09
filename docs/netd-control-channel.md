@@ -1700,8 +1700,8 @@ writable by other users`) rules that directory out, as does a FUSE or `noexec` m
   section 3.3 at once (one administrator prompt) and launches again; otherwise the Network page
   offers "Set up network helper" or "Update network helper". A Lychee that starts with combining
   saved on never shows the prompt by itself.
-- Windows (shipped builds report "Unsupported here" until the Windows 11 checklist of section 12.7 has
-  passed; `src/main/network/merge/windowsInstall.ts` implements the following): before anything else,
+- Windows (`src/main/network/merge/windowsInstall.ts`; Windows on ARM has no helper and reports
+  "Unsupported here"): before anything else,
   check that the current user can be elevated as themselves: `CheckTokenMembership` for
   `BUILTIN\Administrators` (`S-1-5-32-544`) against the process's linked token (`TokenLinkedToken`, the
   full token of a filtered administrator). Lychee does the equivalent by reading its own token's
