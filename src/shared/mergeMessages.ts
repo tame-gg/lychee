@@ -5,3 +5,9 @@ export const TAILSCALE_EXIT_NODE_MESSAGE =
  * which is still shutting down. The controller leaves combining switched on for it. */
 export const SELF_CONFLICT_MESSAGE =
   'the network helper from the last Lychee session is still stopping'
+
+/** The launch failure when the helper's lock is held by Lychee's helper for another account on
+ * this computer: its control socket belongs to that account. The controller switches combining
+ * off for it, since only that account's Lychee can stop it. */
+export const OTHER_USER_MESSAGE =
+  'Lychee is already combining connections for another user on this computer'

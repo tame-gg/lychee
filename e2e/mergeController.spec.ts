@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs'
+import { chmodSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createConnection, createServer, Socket } from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { TAILSCALE_EXIT_NODE_MESSAGE } from '../src/shared/mergeMessages'
+import { OTHER_USER_MESSAGE, TAILSCALE_EXIT_NODE_MESSAGE } from '../src/shared/mergeMessages'
 import { DEFAULT_MERGE_SETTINGS } from '../src/shared/mergeSettings'
 import type { MergeSettings, MergeState } from '../src/shared/types'
 import {
@@ -122,6 +122,27 @@ function severable(): {
   }
 }
 
+// A listening Unix socket this user may not connect to (EACCES), as another account's helper's
+// control socket is to it. The test owns it, so the controller is told it runs as someone else.
+async function lockedSocket(path: string): Promise<{
+  path: string
+  accepted: () => number
+  close: () => Promise<void>
+}> {
+  let accepted = 0
+  const server = createServer((socket) => {
+    accepted++
+    socket.destroy()
+  })
+  await new Promise<void>((resolve) => server.listen(path, resolve))
+  chmodSync(path, 0)
+  return {
+    path,
+    accepted: () => accepted,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+}
+
 // A launcher step held until the test releases it, like an administrator prompt nobody has
 // answered yet. Each call's start and end go into `events`, in the order they happen.
 interface HeldStep<T> {
@@ -222,6 +243,7 @@ interface HarnessOptions {
   settings?: Partial<MergeSettings>
   timing?: Partial<MergeTiming>
   platform?: NodeJS.Platform
+  uid?: number
   connect?: (path: string) => Socket
   readTailscaleStatus?: () => Promise<string | null>
 }
@@ -248,6 +270,7 @@ const test = base.extend<{ make: (options?: HarnessOptions) => Harness }>({
         push: (state) => pushes.push(state),
         log: (line) => logs.push(line),
         platform: options.platform ?? 'linux',
+        uid: options.uid,
         connect: options.connect,
         readTailscaleStatus: options.readTailscaleStatus ?? (async () => null),
         timing: {
@@ -1424,6 +1447,79 @@ test.describe('reattaching', () => {
     expect(h.status()).toBe('off')
     expect(h.stored().enabled).toBe(false)
   })
+
+  const LOCKED_CASES = [
+    {
+      name: 'another user’s helper holding the lock is reported at once, and the switch goes off',
+      theirs: true,
+      ownHelper: false
+    },
+    {
+      name: 'a socket of this user’s that it may not open is still waited for as the last session helper',
+      theirs: false,
+      ownHelper: false
+    },
+    {
+      name: 'this user’s last session helper at another path counts over another user’s socket',
+      theirs: true,
+      ownHelper: true
+    }
+  ]
+  for (const { name, theirs, ownHelper } of LOCKED_CASES) {
+    test(name, async ({ make, netd }) => {
+      test.skip(
+        process.platform === 'win32' || process.getuid?.() === 0,
+        'needs a Unix socket this user may not connect to'
+      )
+      const uid = process.getuid!()
+      const locked = await lockedSocket(`${netd.path}.locked`)
+      try {
+        // The last session's helper, closing every connection before hello as while it stops.
+        if (ownHelper) (await netd.start({ helperVersion: VERSION })).setRejectPeers(true)
+        const h = make({ uid: theirs ? uid + 1 : uid })
+        // As on Linux: this user's own control path first, then the root helper's.
+        h.launcher.existing = async () => [
+          ...(ownHelper ? [{ path: netd.path }] : []),
+          { path: locked.path }
+        ]
+        h.launcher.outcomes = [
+          {
+            kind: 'failed',
+            status: 'another_tool',
+            message: SELF_CONFLICT_MESSAGE,
+            selfConflict: true
+          }
+        ]
+        await h.controller.start()
+        const started = Date.now()
+        await h.controller.setMerging(true)
+        const elapsed = Date.now() - started
+        expect(locked.accepted()).toBe(0)
+        expect(h.launcher.calls).toBe(1)
+        if (theirs && !ownHelper) {
+          // No wait for a helper that is not the last session's, and the switch goes off, as
+          // for any other tool.
+          expect(elapsed).toBeLessThan(2000)
+          expect(h.controller.state()).toMatchObject({
+            status: 'another_tool',
+            message: OTHER_USER_MESSAGE,
+            settings: { enabled: false }
+          })
+          expect(h.stored().enabled).toBe(false)
+          expect(h.logs).toContain(`the network helper at ${locked.path} belongs to another user`)
+        } else {
+          expect(elapsed).toBeGreaterThanOrEqual(2800)
+          expect(h.controller.state()).toMatchObject({
+            status: 'another_tool',
+            message: SELF_CONFLICT_MESSAGE,
+            settings: { enabled: true }
+          })
+        }
+      } finally {
+        await locked.close()
+      }
+    })
+  }
 })
 
 test.describe('setup', () => {

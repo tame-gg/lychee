@@ -1,4 +1,8 @@
-import { SELF_CONFLICT_MESSAGE, TAILSCALE_EXIT_NODE_MESSAGE } from './mergeMessages'
+import {
+  OTHER_USER_MESSAGE,
+  SELF_CONFLICT_MESSAGE,
+  TAILSCALE_EXIT_NODE_MESSAGE
+} from './mergeMessages'
 import type { MergeState, MergeStatus } from './types'
 
 // What each combining status is called and what the user can do about it, for the Network page,
@@ -87,6 +91,14 @@ export const LAST_HELPER_TEXT: MergeStatusText = {
   hint: 'Lychee’s network helper from the last session is still stopping. Use Restart helper in a few seconds to try again.'
 }
 
+/** 'another_tool' when the other tool is Lychee's helper for another account on this computer.
+ * Only one account can combine at a time, and the controller switches combining off for it. */
+export const OTHER_USER_TEXT: MergeStatusText = {
+  label: 'In use by another user',
+  tone: 'attention',
+  hint: 'Lychee is already combining connections for another user on this computer, and only one account can at a time. Switch combining on again once they have stopped.'
+}
+
 // On a Mac the setup step installs the helper, and the page has a button for it.
 const MAC_SETUP_HINTS: Partial<Record<MergeStatus, string>> = {
   not_installed:
@@ -137,6 +149,11 @@ export function lastHelperStopping(state: Pick<MergeState, 'status' | 'message'>
   return state.status === 'another_tool' && state.message === SELF_CONFLICT_MESSAGE
 }
 
+/** The launch failed because Lychee's helper for another account holds the lock. */
+export function otherUserCombining(state: Pick<MergeState, 'status' | 'message'>): boolean {
+  return state.status === 'another_tool' && state.message === OTHER_USER_MESSAGE
+}
+
 function sentence(text: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1)
 }
@@ -153,7 +170,9 @@ export function mergeStatusView(state: MergeStatusFacts, platform?: string): Mer
     ? ONE_CONNECTION_TEXT
     : lastHelperStopping(state)
       ? LAST_HELPER_TEXT
-      : (MERGE_STATUS_TEXT[state.status] ?? MERGE_STATUS_TEXT.unavailable)
+      : otherUserCombining(state)
+        ? OTHER_USER_TEXT
+        : (MERGE_STATUS_TEXT[state.status] ?? MERGE_STATUS_TEXT.unavailable)
   const message = state.message?.trim() || null
   if (state.status === 'error') {
     return { ...entry, label: message ? `Error: ${message}` : 'Error', hint: null, detail: null }
@@ -167,7 +186,8 @@ export function mergeStatusView(state: MergeStatusFacts, platform?: string): Mer
     (state.settings?.enabled === false && SWITCHED_OFF_HINTS.get(entry)) ||
     entry.hint
   // The hint already says what the controller reported.
-  if (entry === LAST_HELPER_TEXT) return { ...entry, hint, detail: null }
+  if (entry === LAST_HELPER_TEXT || entry === OTHER_USER_TEXT)
+    return { ...entry, hint, detail: null }
   const reported = message?.replace(STOPPED_PREFIX, '').trim() || null
   // With no remedy of its own, the status's hint is what the controller reported.
   if (!hint) return { ...entry, hint: reported && sentence(reported), detail: null }

@@ -1,7 +1,7 @@
 import { lstat } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { limitExcludeReason, type NetworkLimitFact } from '../../../shared/mergeLimits'
-import { TAILSCALE_EXIT_NODE_MESSAGE } from '../../../shared/mergeMessages'
+import { OTHER_USER_MESSAGE, TAILSCALE_EXIT_NODE_MESSAGE } from '../../../shared/mergeMessages'
 import {
   DEFAULT_MERGE_SETTINGS,
   validAdapterName,
@@ -78,6 +78,9 @@ export interface MergeControllerOptions {
   log?: (line: string) => void
   connect?: SocketFactory
   platform?: NodeJS.Platform
+  // The user Lychee runs as, who owns the control socket of a helper serving it.
+  // process.getuid() unless set.
+  uid?: number
   timing?: Partial<MergeTiming>
   readTailscaleStatus?: () => Promise<string | null>
 }
@@ -106,10 +109,12 @@ interface Attached {
   hello: HelloResult
 }
 
-// What is at a control path when no helper could be reattached there, from least to most alive:
-// nothing, a socket file nobody accepts on, or something that accepted the connection.
-type Seen = 'gone' | 'refused' | 'listening'
-const SEEN_ORDER: readonly Seen[] = ['gone', 'refused', 'listening']
+// What is at a control path when no helper could be reattached there: nothing, another account's
+// helper's socket, which this user may not connect to, a socket file nobody accepts on, or
+// something that accepted the connection. In this order, a later one says more about whether this
+// user's own helper still runs, so it counts over an earlier one.
+type Seen = 'gone' | 'other_user' | 'refused' | 'listening'
+const SEEN_ORDER: readonly Seen[] = ['gone', 'other_user', 'refused', 'listening']
 
 type Adoption =
   | ({ kind: 'adopted' } & Attached)
@@ -927,6 +932,13 @@ export class MergeController {
         const code = (error as NodeJS.ErrnoException).code
         if (code === 'ENOENT') return 'gone'
         if (code === 'ECONNREFUSED') return 'refused'
+        if (
+          (code === 'EACCES' || code === 'EPERM') &&
+          (await this.ownedByAnotherUser(candidate.path))
+        ) {
+          this.log(`the network helper at ${candidate.path} belongs to another user`)
+          return 'other_user'
+        }
         this.log(`not reattaching to the network helper at ${candidate.path}: ${describe(error)}`)
         return 'listening'
       }
@@ -941,6 +953,21 @@ export class MergeController {
         }
       }
       await sleep(this.timing.connectRetryMs)
+    }
+  }
+
+  // A root helper's control socket belongs to the user it serves, and only they may connect
+  // (spec 2.5), so a socket this user may not connect to and does not own is another account's
+  // helper. Root owns it only while the helper starts, which says nothing about whose it is.
+  private async ownedByAnotherUser(path: string): Promise<boolean> {
+    const uid = this.options.uid ?? process.getuid?.()
+    // A named pipe cannot be looked at without opening it (see socketGone).
+    if (uid === undefined || path.startsWith('\\\\')) return false
+    try {
+      const stat = await lstat(path)
+      return stat.isSocket() && stat.uid !== uid && stat.uid !== 0
+    } catch {
+      return false
     }
   }
 
@@ -973,6 +1000,9 @@ export class MergeController {
       if (found.kind === 'adopted') return found
       if (this.abandoned(intent)) return this.stopStarting()
       if (found.kind === 'refused') return this.fail(found.failure)
+      // Another account's helper holds the lock, not the last session's: no wait ends that, so
+      // the switch goes off.
+      if (found.seen === 'other_user') return this.fail(failed('another_tool', OTHER_USER_MESSAGE))
       const late = Date.now() >= deadline
       // A helper that is shutting down refuses connections while it still holds its lock, so a
       // refused socket counts as gone only once the wait is over.
