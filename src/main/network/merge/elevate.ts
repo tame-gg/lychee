@@ -62,6 +62,9 @@ export interface LaunchedHelper {
   process: HelperProcess
   path: string
   verify?: () => Promise<void>
+  // The launch returned while its administrator prompt (pkexec's or UAC's) may still be up: the
+  // helper starts, and makes its control path, only once someone answers it.
+  prompting?: true
 }
 
 export interface FailedLaunch {
@@ -667,7 +670,7 @@ export class NativeLauncher implements Launcher {
     const path = LINUX_ROOT_CONTROL
     const helper = spawnHelper(pkexec, [target, 'serve', '--control', path], this.env.env, this.log)
     const early = await helper.exitWithin(EARLY_EXIT_MS)
-    if (!early) return { kind: 'launched', process: helper, path }
+    if (!early) return { kind: 'launched', process: helper, path, prompting: true }
     if (helper.spawnError?.code === 'ENOENT') {
       return failed('not_installed', 'the network helper needs pkexec, which is not installed')
     }
@@ -775,7 +778,13 @@ export class NativeLauncher implements Launcher {
     )
     const early = await helper.exitWithin(EARLY_EXIT_MS)
     if (early) return failedExit(early, helper.stderr, 'win32')
-    return { kind: 'launched', process: helper, path, verify: pipeOwnedBy(path, identity.sid) }
+    return {
+      kind: 'launched',
+      process: helper,
+      path,
+      verify: pipeOwnedBy(path, identity.sid),
+      prompting: true
+    }
   }
 }
 

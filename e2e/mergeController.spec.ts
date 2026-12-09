@@ -1,4 +1,5 @@
-import { chmodSync, readFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { chmodSync, lstatSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createConnection, createServer, Socket } from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -14,6 +15,7 @@ import {
   type HelperExit,
   type HelperProcess,
   type InstallResult,
+  type LaunchedHelper,
   type Launcher,
   type LaunchResult,
   type RemoveResult
@@ -22,6 +24,7 @@ import {
   BUSY_MESSAGE,
   MergeController,
   NO_ADAPTERS_MESSAGE,
+  PROMPT_TIMEOUT_MESSAGE,
   REPAIR_SWITCHED_ON_MESSAGE,
   STOPPED_MESSAGE,
   type MergeTiming
@@ -92,6 +95,41 @@ function manualProcess(
   }
 }
 
+// A pkexec or UAC launch that returned while its prompt is still up. It runs until the test ends
+// it, as the helper started from an answered prompt would end, or until it is stopped, which ends
+// it a moment later, as SIGTERM ends pkexec while the prompt waits.
+function promptProcess(stderr = ''): {
+  process: HelperProcess
+  end: (code: number) => void
+  kills: () => number
+} {
+  let ended: HelperExit | null = null
+  let kills = 0
+  let resolve!: (exit: HelperExit) => void
+  const exited = new Promise<HelperExit>((done) => (resolve = done))
+  const finish = (exit: HelperExit): void => {
+    if (ended) return
+    ended = exit
+    resolve(exit)
+  }
+  return {
+    process: {
+      pid: null,
+      get exit() {
+        return ended
+      },
+      exited,
+      stderr,
+      kill: () => {
+        kills++
+        setTimeout(() => finish({ code: null, signal: 'SIGTERM' }), 50)
+      }
+    },
+    end: (code) => finish({ code, signal: null }),
+    kills: () => kills
+  }
+}
+
 // A socket factory whose connections the test can cut, after which every connect is refused
 // until it is restored: a Lychee that died without sending quit, or one that cannot reach the
 // helper for a while.
@@ -144,6 +182,19 @@ async function lockedSocket(path: string): Promise<{
     accepted: () => accepted,
     close: () => new Promise<void>((resolve) => server.close(() => resolve()))
   }
+}
+
+// A Unix socket file nobody accepts on, as a helper killed with -9 leaves it: a connect to it is
+// refused.
+async function staleSocket(path: string): Promise<void> {
+  const listen = `require('node:net').createServer().listen(process.argv[1], () => console.log('up'))`
+  const crashed = spawn(process.execPath, ['-e', listen, path], {
+    stdio: ['ignore', 'pipe', 'ignore']
+  })
+  await new Promise((resolve) => crashed.stdout?.once('data', resolve))
+  crashed.kill('SIGKILL')
+  await new Promise((resolve) => crashed.once('exit', resolve))
+  expect(lstatSync(path).isSocket()).toBe(true)
 }
 
 // A launcher step held until the test releases it, like an administrator prompt nobody has
@@ -606,6 +657,210 @@ test.describe('launch outcomes', () => {
     await h.controller.setMerging(true)
     expect(h.status()).toBe('unavailable')
     expect(h.controller.state().message).toBe(BUSY_MESSAGE)
+  })
+})
+
+// pkexec, and UAC in a development build on Windows, return from the launch while their prompt
+// is still up, and the helper makes its control path only once someone answers it.
+test.describe('a launch whose administrator prompt is still up', () => {
+  // A connect timeout this short shows that the wait for the prompt goes on past it.
+  const timing = { connectTimeoutMs: 300, promptTimeoutMs: 60000 }
+
+  type Prompt = ReturnType<typeof promptProcess>
+
+  // Each launch returns a new prompt for `path`, as NativeLauncher does for pkexec.
+  function promptedLaunches(h: Harness, path: string, prompting = true, stderr = ''): Prompt[] {
+    const prompts: Prompt[] = []
+    h.launcher.launch = async () => {
+      h.launcher.calls++
+      const prompt = promptProcess(stderr)
+      prompts.push(prompt)
+      const launched: LaunchedHelper = { kind: 'launched', path, process: prompt.process }
+      if (prompting) launched.prompting = true
+      return launched
+    }
+    return prompts
+  }
+
+  test('is waited for past the connect timeout, and its helper is turned on once it is answered', async ({
+    make,
+    netd
+  }) => {
+    const h = make({ timing })
+    const prompts = promptedLaunches(h, netd.path)
+    await h.controller.start()
+    const turningOn = h.controller.setMerging(true)
+    await sleep(1000)
+    expect(h.status()).toBe('starting')
+    // The password is typed: the helper starts and makes its control path.
+    await netd.start({ helperVersion: VERSION })
+    await turningOn
+    expect(h.controller.state()).toMatchObject({
+      status: 'on',
+      helperState: 'on',
+      settings: { enabled: true }
+    })
+    expect(new Set(h.pushes.map((push) => push.status))).toEqual(new Set(['off', 'starting', 'on']))
+    expect(h.launcher.calls).toBe(1)
+    expect(prompts[0].kills()).toBe(0)
+  })
+
+  test('nobody answering it in time stops the launch and turns the switch off', async ({
+    make,
+    netd
+  }) => {
+    const h = make({ timing: { ...timing, promptTimeoutMs: 1000 } })
+    const prompts = promptedLaunches(h, netd.path)
+    await h.controller.start()
+    const started = Date.now()
+    await h.controller.setMerging(true)
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1000)
+    expect(h.controller.state()).toMatchObject({
+      status: 'needs_permission',
+      message: PROMPT_TIMEOUT_MESSAGE,
+      settings: { enabled: false }
+    })
+    expect(h.stored().enabled).toBe(false)
+    expect(prompts[0].kills()).toBe(1)
+    expect(new Set(h.pushes.map((push) => push.status))).toEqual(
+      new Set(['off', 'starting', 'needs_permission'])
+    )
+    // As after a declined prompt, the next start of Lychee does not ask again.
+    await h.controller.start()
+    expect(h.launcher.calls).toBe(1)
+  })
+
+  test('switching off while it is up stops the launch at once', async ({ make, netd }) => {
+    const h = make({ timing })
+    const prompts = promptedLaunches(h, netd.path)
+    await h.controller.start()
+    const turningOn = h.controller.setMerging(true)
+    await sleep(600)
+    const off = Date.now()
+    await h.controller.setMerging(false)
+    await turningOn
+    expect(Date.now() - off).toBeLessThan(1000)
+    expect(prompts[0].kills()).toBe(1)
+    expect(h.controller.state()).toMatchObject({
+      status: 'off',
+      message: null,
+      settings: { enabled: false }
+    })
+    // Switching on again asks again, and that prompt's helper is the one turned on.
+    const again = h.controller.setMerging(true)
+    await expect.poll(() => h.launcher.calls).toBe(2)
+    await netd.start({ helperVersion: VERSION })
+    await again
+    expect(h.status()).toBe('on')
+    expect(prompts[1].kills()).toBe(0)
+  })
+
+  test('quitting while it is up stops the launch', async ({ make, netd }) => {
+    const h = make({ timing })
+    const prompts = promptedLaunches(h, netd.path)
+    await h.controller.start()
+    const turningOn = h.controller.setMerging(true)
+    await sleep(600)
+    const quit = Date.now()
+    await h.controller.shutdown()
+    await turningOn
+    expect(Date.now() - quit).toBeLessThan(1000)
+    await expect.poll(() => prompts[0].process.exit).toEqual({ code: null, signal: 'SIGTERM' })
+    expect(prompts[0].kills()).toBe(1)
+  })
+
+  test('a launch that does not prompt gets only the connect timeout', async ({ make, netd }) => {
+    const h = make({ timing })
+    const prompts = promptedLaunches(h, netd.path, false)
+    await h.controller.start()
+    const started = Date.now()
+    await h.controller.setMerging(true)
+    expect(Date.now() - started).toBeLessThan(3000)
+    expect(h.status()).toBe('unavailable')
+    expect(h.controller.state().message).toMatch(/^could not connect to the network helper: /)
+    expect(prompts[0].kills()).toBe(0)
+  })
+
+  test('a socket a crashed helper left at the control path does not end the wait', async ({
+    make,
+    netd
+  }) => {
+    test.skip(process.platform === 'win32', 'needs a Unix socket nobody listens on')
+    await staleSocket(netd.path)
+    const h = make({ timing })
+    promptedLaunches(h, netd.path)
+    await h.controller.start()
+    const turningOn = h.controller.setMerging(true)
+    await sleep(1000)
+    expect(h.status()).toBe('starting')
+    // The helper replaces the stale socket once the prompt is answered.
+    rmSync(netd.path)
+    await netd.start({ helperVersion: VERSION })
+    await turningOn
+    expect(h.status()).toBe('on')
+  })
+
+  test('another user’s socket at the control path does not end the wait, and the exit 4 says whose it is', async ({
+    make,
+    netd
+  }) => {
+    test.skip(
+      process.platform === 'win32' || process.getuid?.() === 0,
+      'needs a Unix socket this user may not connect to'
+    )
+    const locked = await lockedSocket(`${netd.path}.locked`)
+    try {
+      const h = make({ timing, uid: process.getuid!() + 1 })
+      h.launcher.existing = async () => [{ path: locked.path }]
+      const prompts = promptedLaunches(
+        h,
+        locked.path,
+        true,
+        'error: lychee-netd is already running\n'
+      )
+      await h.controller.start()
+      const turningOn = h.controller.setMerging(true)
+      await sleep(1000)
+      expect(h.status()).toBe('starting')
+      // The password is typed, and the new helper finds the lock taken.
+      prompts[0].end(4)
+      await turningOn
+      expect(h.controller.state()).toMatchObject({
+        status: 'another_tool',
+        message: OTHER_USER_MESSAGE,
+        settings: { enabled: false }
+      })
+      expect(locked.accepted()).toBe(0)
+      expect(h.launcher.calls).toBe(1)
+    } finally {
+      await locked.close()
+    }
+  })
+
+  test('a socket of this user’s at the control path that refuses it gets only the connect timeout', async ({
+    make,
+    netd
+  }) => {
+    test.skip(
+      process.platform === 'win32' || process.getuid?.() === 0,
+      'needs a Unix socket this user may not connect to'
+    )
+    // The socket is this user's, so it is not one the new helper is kept from: something already
+    // answers there, and no prompt is still waiting to start it.
+    const locked = await lockedSocket(`${netd.path}.locked`)
+    try {
+      const h = make({ timing: { ...timing, promptTimeoutMs: 5000 } })
+      const prompts = promptedLaunches(h, locked.path)
+      await h.controller.start()
+      const started = Date.now()
+      await h.controller.setMerging(true)
+      expect(Date.now() - started).toBeLessThan(3000)
+      expect(h.status()).toBe('unavailable')
+      expect(h.controller.state().message).toMatch(/^could not connect to the network helper: /)
+      expect(prompts[0].kills()).toBe(0)
+    } finally {
+      await locked.close()
+    }
   })
 })
 

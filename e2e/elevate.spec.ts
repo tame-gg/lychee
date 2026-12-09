@@ -351,10 +351,30 @@ test.describe('pkexec', () => {
         kind: 'launched',
         path: join(root, 'run', 'lychee', 'netd.sock')
       })
+      // Nothing asks for a password, so Lychee waits no longer than for any helper.
+      expect(result).not.toHaveProperty('prompting')
       if (result.kind !== 'launched') throw new Error('unreachable')
       result.process.kill()
       await result.process.exited
       expect(existsSync(join(root, 'fixed-argv'))).toBe(false)
+    })
+
+    test('a pkexec still showing its prompt when the launch returns is a prompting launch', async () => {
+      const asking = join(root, 'fixed', 'pkexec-asking')
+      writeFileSync(
+        asking,
+        `#!/bin/bash\necho "$@" > '${join(root, 'fixed-argv')}'\nexec /bin/sleep 30\n`,
+        { mode: 0o755 }
+      )
+      const result = await launcher(() => asking).launch()
+      expect(result).toMatchObject({ kind: 'launched', path: LINUX_ROOT_CONTROL, prompting: true })
+      if (result.kind !== 'launched') throw new Error('unreachable')
+      expect(readFileSync(join(root, 'fixed-argv'), 'utf8')).toBe(
+        `${helper} serve --control /run/lychee-netd/netd.sock\n`
+      )
+      // Stopping the launch ends pkexec, and with it the prompt.
+      result.process.kill()
+      expect(await result.process.exited).toEqual({ code: null, signal: 'SIGTERM' })
     })
 
     test('a helper that refuses slowly still falls back to pkexec, despite a stale socket', async () => {
@@ -915,6 +935,40 @@ test.describe('the Windows launcher', () => {
       status: 'unavailable',
       message: expect.stringContaining('cannot read the Windows user identity')
     })
+  })
+
+  test('the UAC launch is a prompting launch, since it returns while UAC still asks', async () => {
+    test.skip(process.platform === 'win32', 'the fake whoami and PowerShell are shell scripts')
+    // Both tools are found under SystemRoot only, so shims there stand in for them.
+    const system32 = join(root, 'win', 'System32')
+    const powershellDir = join(system32, 'WindowsPowerShell', 'v1.0')
+    mkdirSync(powershellDir, { recursive: true })
+    writeFileSync(
+      join(system32, 'whoami.exe'),
+      [
+        '#!/bin/bash',
+        'case $1 in',
+        `  /user) echo '"pc\\someone","S-1-5-21-1-2-3-1001"' ;;`,
+        `  /groups) echo '"BUILTIN\\Administrators","Alias","S-1-5-32-544","Group used for deny only"' ;;`,
+        'esac'
+      ].join('\n'),
+      { mode: 0o755 }
+    )
+    // PowerShell still waiting for the UAC answer: it notes what it would elevate and keeps running.
+    writeFileSync(
+      join(powershellDir, 'powershell.exe'),
+      `#!/bin/bash\necho "$LYCHEE_NETD_EXE $LYCHEE_NETD_CONTROL" > '${join(root, 'elevating')}'\nexec /bin/sleep 30\n`,
+      { mode: 0o755 }
+    )
+    const knob = { SystemRoot: join(root, 'win'), LYCHEE_NETD_WINDOWS: '1' }
+    const result = await new NativeLauncher(windowsEnv({ env: knob })).launch()
+    const pipe = '\\\\.\\pipe\\lychee-netd-S-1-5-21-1-2-3-1001'
+    expect(result).toMatchObject({ kind: 'launched', path: pipe, prompting: true })
+    if (result.kind !== 'launched') throw new Error('unreachable')
+    expect(readFileSync(join(root, 'elevating'), 'utf8')).toBe(`${binary} ${pipe}\n`)
+    // Stopping the launch ends the PowerShell process that asked.
+    result.process.kill()
+    expect(await result.process.exited).toEqual({ code: null, signal: 'SIGTERM' })
   })
 
   test('a Windows launcher is handed every step', async () => {

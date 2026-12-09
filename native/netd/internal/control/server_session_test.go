@@ -250,6 +250,53 @@ func TestGraceAfterFirstClientLeavesBeforeHello(t *testing.T) {
 	}
 }
 
+// TestArrivalCancelsGrace covers a client that connects while the grace
+// timer runs, before or after a session existed, and has not said hello
+// when the timer would have fired: Lychee reconnecting late in the grace
+// period, or starting again after a crash. The connection's arrival cancels
+// the timer, so the helper is still there to take the hello. The hello would
+// cancel it as well, but only once it arrives.
+func TestArrivalCancelsGrace(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		leave func(h *harness)
+	}{
+		{"no session yet", func(h *harness) { h.dial().conn.Close() }},
+		{"after a session", func(h *harness) {
+			c := h.dial()
+			c.hello()
+			c.conn.Close()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := startHarness(t, nil)
+			tc.leave(h)
+			h.clk.waitForTimer(t, GracePeriod)
+			h.clk.Advance(8 * time.Second)
+			h.settle()
+
+			c := h.dial()
+			// The connection's hello timer is set once its arrival has been
+			// sent to the server loop; the settle lets the loop take it.
+			h.clk.waitForTimer(t, HelloTimeout)
+			h.settle()
+			// Past the first timer's deadline, before the hello timeout.
+			h.clk.Advance(3 * time.Second)
+			h.settle()
+			select {
+			case <-h.exited:
+				t.Fatal("the grace timer fired while a new connection was about to say hello")
+			default:
+			}
+			c.hello()
+			c.send(map[string]any{"id": 2, "cmd": "status"})
+			if ok, _ := responseByID(c, 2)["ok"].(bool); !ok {
+				t.Fatal("the new session does not answer status")
+			}
+		})
+	}
+}
+
 func TestStartupTimeout(t *testing.T) {
 	h := startHarness(t, nil)
 	h.clk.waitForTimer(t, StartupTimeout)
