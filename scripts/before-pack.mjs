@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { Arch } from 'electron-builder'
 import { WINTUN_DLL_SHA256 } from './fetch-wintun.mjs'
 import { netdBinaryName, netdTarget } from './netd-target.mjs'
+import { netdVersion } from './netd-version.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -21,21 +22,24 @@ export default async function beforePack(context) {
   writeHelperManifest(target, netdBinaryName(context.electronPlatformName))
 }
 
-// Records the helper this package ships, and its SHA-256, in out/main/netd-helper.json. beforePack
-// runs before electron-builder copies the app files, so the file lands in this arch's app.asar,
-// where the Windows helper install reads the hashes it requires of its Program Files copy. In
-// today's unsigned per-user installs app.asar is as writable as the helper, so the hash is an
-// integrity check, not a security boundary.
+// Records the helper this package ships, its version and its SHA-256, in out/main/netd-helper.json.
+// beforePack runs before electron-builder copies the app files, so the file lands in this arch's
+// app.asar, where the Windows helper install reads the hashes it requires of its Program Files
+// copy. In today's unsigned per-user installs app.asar is as writable as the helper, so the hash is
+// an integrity check, not a security boundary. The version is the one build-netd.mjs just stamped
+// into the helper; check-netd-package.mjs requires the packaged helper and the app's main bundle
+// to carry the same one.
 //
 // The hash is of the helper as built. With a certificate configured, electron-builder re-signs a
 // Windows exe while copying it, and osx-sign signs the macOS helper after afterPack, so the value
 // describes the shipped file only in an unsigned build. check-netd-package.mjs compares the two
-// for the Windows helper, and refuses a signed one. Windows arm64 ships no helper, so its hash is
-// null.
+// for the Windows helper, and refuses a signed one. Windows arm64 ships no helper, so its version
+// and hash are null.
 function writeHelperManifest(target, binaryName) {
   const binary = join(root, 'build', 'netd', target, binaryName)
   const manifest = {
     target,
+    helperVersion: target === 'win-arm64' ? null : netdVersion(),
     sha256:
       target === 'win-arm64'
         ? null

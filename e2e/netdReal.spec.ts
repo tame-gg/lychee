@@ -45,6 +45,7 @@ import {
   helperEnvironment,
   helperProcesses,
   helperVersion,
+  HELPER_VERSION,
   hostTarget,
   httpStatus,
   installed,
@@ -62,7 +63,6 @@ import {
   sudo,
   sudoOk,
   usableAdapters,
-  VERSION,
   within,
   type Session
 } from './netd/realHelper'
@@ -498,7 +498,7 @@ test.describe('Linux', () => {
     await controller.setMerging(true)
     const on = controller.state()
     expect(on.status, lab.explain(on)).toBe('on')
-    expect(on.helper).toMatchObject({ version: VERSION, os: 'linux' })
+    expect(on.helper).toMatchObject({ version: HELPER_VERSION, os: 'linux' })
     expect(on.helper?.capabilities).toContain('link_counters')
     expect(session.launcher.launched.map((launched) => launched.path)).toEqual([LINUX_ROOT_CONTROL])
     // The capability probe ran first and exited 3; pkexec then ran the helper itself, whose
@@ -694,7 +694,7 @@ test.describe('Linux', () => {
           packaged: true,
           resourcesPath: resources,
           appRoot: join(resources, 'app.asar'),
-          version: version ?? '',
+          helperVersion: version ?? '',
           env: {
             ...process.env,
             XDG_RUNTIME_DIR: runtimeDir,
@@ -705,7 +705,7 @@ test.describe('Linux', () => {
         lab.log('launcher'),
         { pkexec: () => shim }
       )
-      const session = lab.session('controller', launcher, { version: version ?? '' })
+      const session = lab.session('controller', launcher, { helperVersion: version ?? '' })
       const calls = shimCalls().length
       await session.controller.start()
       await session.controller.setMerging(true)
@@ -830,7 +830,7 @@ test.describe('macOS', () => {
       await controller.setMerging(true)
       const on = controller.state()
       expect(on.status, lab.explain(on)).toBe('on')
-      expect(on.helper).toMatchObject({ version: VERSION, os: 'darwin' })
+      expect(on.helper).toMatchObject({ version: HELPER_VERSION, os: 'darwin' })
       expect(on.helper?.capabilities).toEqual(
         expect.arrayContaining(['link_counters', 'keep_adapter_on_off'])
       )

@@ -17,9 +17,12 @@ import { HELPER_MANIFEST } from './before-pack.mjs'
 import { WINTUN_DLL_SHA256 } from './fetch-wintun.mjs'
 import { STDLIB_HEADING, noticeHeadings, noticeModules } from './netd-notices.mjs'
 import { netdBinaryName, netdTarget } from './netd-target.mjs'
+import { NETD_VERSION_PATTERN } from './netd-version.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
-const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+// The main process's bundle inside app.asar (package.json's main), where electron.vite.config.ts
+// builds in the helper version Lychee requires.
+const MAIN_BUNDLE = join('out', 'main', 'index.js')
 
 // app.asar is written by the @electron/asar that app-builder-lib pins, which Lychee does not
 // depend on directly. Load that same copy through electron-builder, so reading the archive does
@@ -52,8 +55,10 @@ export default async function checkNetdPackage(context) {
     if (existsSync(binary)) throw new Error(`${binary} must not ship on Windows arm64 yet`)
     if (!entries.includes('UNSUPPORTED'))
       throw new Error(`${helperDir} lacks the UNSUPPORTED marker`)
-    if (manifest.sha256 !== null) {
-      throw new Error(`${HELPER_MANIFEST} records a helper hash, but Windows arm64 ships no helper`)
+    if (manifest.sha256 !== null || manifest.helperVersion !== null) {
+      throw new Error(
+        `${HELPER_MANIFEST} records a helper hash or version, but Windows arm64 ships no helper`
+      )
     }
     return
   }
@@ -65,7 +70,8 @@ export default async function checkNetdPackage(context) {
   }
   checkHeader(binary, platform, arch)
   checkGoBuild(binary, platform, arch, notices)
-  checkVersion(binary, platform, arch)
+  checkHelperVersion(binary, manifest.helperVersion, runnableHere(platform, arch))
+  checkMainBundle(readAppFile(resourcesDir, MAIN_BUNDLE), manifest.helperVersion)
   if (target === 'win-x64') {
     checkWintun(helperDir)
     checkHelperHash(binary, manifest)
@@ -90,21 +96,35 @@ function checkLicenses(resourcesDir, helperDir) {
   return { path, modules: noticeModules(text) }
 }
 
-// Reads the helper manifest that before-pack.mjs wrote into this package's app.asar (or app/
-// folder, if asar is off) and checks it describes this target.
-function readHelperManifest(resourcesDir, target) {
+// Reads a file of the app from this package's app.asar (or app/ folder, if asar is off).
+function readAppFile(resourcesDir, path) {
   const asar = join(resourcesDir, 'app.asar')
-  let raw
   try {
-    raw = existsSync(asar)
-      ? extractFile(asar, HELPER_MANIFEST)
-      : readFileSync(join(resourcesDir, 'app', HELPER_MANIFEST))
+    return existsSync(asar)
+      ? extractFile(asar, path)
+      : readFileSync(join(resourcesDir, 'app', path))
   } catch (error) {
-    throw new Error(`Packaged app lacks ${HELPER_MANIFEST}: ${error.message}`)
+    throw new Error(`Packaged app lacks ${path}: ${error.message}`)
   }
-  const manifest = JSON.parse(raw.toString('utf8'))
+}
+
+// Reads the helper manifest that before-pack.mjs wrote into this package's app and checks it
+// describes this target.
+function readHelperManifest(resourcesDir, target) {
+  const manifest = JSON.parse(readAppFile(resourcesDir, HELPER_MANIFEST).toString('utf8'))
   if (manifest.target !== target) {
     throw new Error(`Packaged ${HELPER_MANIFEST} is for ${manifest.target}, expected ${target}`)
+  }
+  if (
+    target !== 'win-arm64' &&
+    !(
+      typeof manifest.helperVersion === 'string' &&
+      NETD_VERSION_PATTERN.test(manifest.helperVersion)
+    )
+  ) {
+    throw new Error(
+      `Packaged ${HELPER_MANIFEST} has helper version ${manifest.helperVersion}, not netd-<12 hex digits>`
+    )
   }
   const wintun = target === 'win-x64' ? WINTUN_DLL_SHA256.amd64 : null
   if (manifest.wintunSha256 !== wintun) {
@@ -252,20 +272,44 @@ function checkGoBuild(binary, platform, arch, notices) {
   }
 }
 
-function checkVersion(binary, platform, arch) {
+function runnableHere(platform, arch) {
   const hostArch = process.arch === 'arm64' ? 'arm64' : 'x64'
-  const runnable =
+  return (
     (platform === 'win32' ? 'win32' : platform === 'linux' ? 'linux' : 'darwin') ===
       process.platform && arch === hostArch
+  )
+}
+
+// Lychee runs only a helper of the version it was built with, so a helper and an app built from
+// different helper sources must not ship together: the packaged helper must carry the version in
+// the manifest, which is the one build-netd.mjs stamped at beforePack. A helper this machine can
+// run reports it; one built for another OS or architecture is searched for it, since
+// -X main.version puts the string among the binary's bytes.
+export function checkHelperVersion(binary, helperVersion, runnable) {
   if (runnable) {
     const stdout = execFileSync(binary, ['version'], { encoding: 'utf8', timeout: 10000 })
     const built = /lychee-netd\s+(\S+)/.exec(stdout)?.[1]
-    if (built !== version) {
-      throw new Error(`${binary} reports version ${built}, package.json says ${version}`)
+    if (built !== helperVersion) {
+      throw new Error(
+        `${binary} reports version ${built}, but ${HELPER_MANIFEST} records ${helperVersion}`
+      )
     }
     return
   }
-  if (!readFileSync(binary).includes(Buffer.from(version))) {
-    throw new Error(`${binary} does not carry version ${version}`)
+  if (!readFileSync(binary).includes(Buffer.from(helperVersion))) {
+    throw new Error(`${binary} does not carry version ${helperVersion}`)
+  }
+}
+
+// The app's half of the same check: electron.vite.config.ts builds the helper version Lychee
+// requires into the main bundle, which is built before beforePack, so it must be the version of
+// the helper the package ships.
+export function checkMainBundle(bundle, helperVersion) {
+  if (!bundle.includes(Buffer.from(helperVersion))) {
+    const found = [...new Set(bundle.toString('latin1').match(/netd-[0-9a-f]{12}/g) ?? [])]
+    throw new Error(
+      `${MAIN_BUNDLE} requires network helper ${found.join(', ') || 'of no version'}, but the ` +
+        `package ships ${helperVersion}; build the app and the helper from the same tree`
+    )
   }
 }

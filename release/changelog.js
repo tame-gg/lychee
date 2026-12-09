@@ -4,9 +4,13 @@
  * entry in the same PR as the version bump, newest first.
  *
  * `kind` is one of new, faster, improved or fixed; `text` may wrap `code` in backticks.
- * Every release after v0.1.3 replaces the network helper, which carries Lychee's version, so its
- * release notes end with a line on when combining asks for an administrator password
- * (NETD_RELEASE_NOTE in scripts/release-notes.mjs). An entry need not say it again.
+ * A release after v0.1.3 that changes the network helper replaces it (the helper's version is a
+ * hash of its source, scripts/netd-version.mjs, and Lychee runs only its own), so its release notes
+ * end with a line on when combining may ask for an administrator password (NETD_RELEASE_NOTE in
+ * scripts/release-notes.mjs, which compares the helper with that of the previous release that is
+ * not a pre-release and of the pre-releases since). An entry need not say it again. v0.1.3's
+ * helper carries Lychee's version instead, which is why its entry says that every update asks, and
+ * the release after it always gets that line. Entries of published releases stay as they shipped.
  */
 ;(function (root) {
   'use strict'

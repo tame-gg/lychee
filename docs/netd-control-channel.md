@@ -426,7 +426,11 @@ rule on every path, capabilities, `pkexec` and `sudo` alike.
 (`osascript … with administrator privileges`; the script is built by
 `src/main/network/merge/macInstall.ts`). The prompt appears only when the user asks for it: by
 switching Combine connections on while the helper is missing or out of date, or with Set up network
-helper or Update network helper. It runs one `/bin/sh` script, which stops at the first failure:
+helper or Update network helper. Before it, the unprivileged client runs `lychee-netd version` on the
+helper Lychee carries and, when that reports another version than the one this Lychee was built with
+(a development build's `build/netd` copy can be older than its source), fails the setup without a
+prompt; a helper it cannot run is set up as before, and the launch then checks the installed copy.
+The prompt runs one `/bin/sh` script, which stops at the first failure:
 
 1. `/Library` and `/Library/PrivilegedHelperTools` MUST be real directories owned by root with no
    group or world write bit. `/Library/PrivilegedHelperTools` is created `0755` when it is missing;
@@ -464,9 +468,9 @@ happens inside the setup prompt (step 4 above), because the file is unreadable t
 Launching never prompts. Before every launch the unprivileged client checks, in this order: that the
 helper, `/Library/PrivilegedHelperTools`, `/Library` and `/` are owned by root with no group or world
 write bit and that none of them is a symlink (`lstat`), otherwise "helper not installed"; that
-`lychee-netd version` of the installed copy reports Lychee's own version, otherwise "helper out of
-date"; and that `sudo -n -l` with that exact command line succeeds, which it does only if sudo itself
-accepts it, otherwise "helper not installed". Both statuses offer the setup again rather than
+`lychee-netd version` of the installed copy reports the helper version this Lychee was built with
+(section 5.2), otherwise "helper out of date"; and that `sudo -n -l` with that exact command line
+succeeds, which it does only if sudo itself accepts it, otherwise "helper not installed". Both statuses offer the setup again rather than
 attempting the launch. `cleanup` is not in the rule; it is performed over the channel (section 7.13).
 The rule file holds one user's rule: on a Mac with several accounts, the latest account to run the
 setup is the one allowed.
@@ -676,7 +680,7 @@ Response:
   "ok": true,
   "result": {
     "protocol": 1,
-    "helper_version": "0.2.0",
+    "helper_version": "netd-5a1c7e3f9b20",
     "os": "linux",
     "arch": "amd64",
     "pid": 48213,
@@ -698,22 +702,22 @@ Response:
 }
 ```
 
-| Field                 | Type                    | Meaning                                                                                                                                                                                                                                |
-| --------------------- | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `protocol`            | integer                 | the version chosen: the highest in the client's list that the helper supports                                                                                                                                                          |
-| `helper_version`      | string                  | `main.version` as built: Lychee's `package.json` version, which the client MUST require to equal its own version (`"dev"` for unversioned builds); a mismatch is "Network helper is out of date" (plan section 4)                      |
-| `os`, `arch`          | string                  | Go's `GOOS` and `GOARCH` (`linux`, `darwin`, `windows`; `amd64`, `arm64`, ...)                                                                                                                                                         |
-| `pid`                 | integer                 | the helper's pid                                                                                                                                                                                                                       |
-| `instance`            | string                  | 32 lowercase hex characters, random per helper process. A reconnecting client compares it with the previous value: equal means the same helper and all state is preserved; different means a new helper that must be configured again. |
-| `session`             | integer                 | 1 for the first session of this helper process, incremented for each later one                                                                                                                                                         |
-| `auth.model`          | string (open)           | `unix_peer_uid` or `windows_pipe_sid`                                                                                                                                                                                                  |
-| `auth.privilege`      | string (open)           | `root`, `capabilities` or `elevated`                                                                                                                                                                                                   |
-| `auth.authorized_uid` | integer                 | present on Linux and macOS                                                                                                                                                                                                             |
-| `auth.authorized_sid` | string                  | present on Windows                                                                                                                                                                                                                     |
-| `capabilities`        | array of strings (open) | optional features of this helper, section 5.3                                                                                                                                                                                          |
-| `limits`              | object                  | the constants of section 1.5; clients MUST use these values rather than their own                                                                                                                                                      |
-| `capture.available`   | boolean                 | `false` when `platform.CheckDriver` failed at start (no `/dev/net/tun`, no `wintun.dll`); `on` will fail with `unsupported_platform` but stats still work                                                                              |
-| `capture.error`       | string or null          | the driver check's message when `available` is false                                                                                                                                                                                   |
+| Field                 | Type                    | Meaning                                                                                                                                                                                                                                                                                                      |
+| --------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `protocol`            | integer                 | the version chosen: the highest in the client's list that the helper supports                                                                                                                                                                                                                                |
+| `helper_version`      | string                  | `main.version` as built: the helper's build version, a hash of its source (`netd-<12 hex>`, `scripts/netd-version.mjs`; `"dev"` for unversioned builds); the client MUST require it to equal the version of the helper it was built with, and a mismatch is "Network helper is out of date" (plan section 4) |
+| `os`, `arch`          | string                  | Go's `GOOS` and `GOARCH` (`linux`, `darwin`, `windows`; `amd64`, `arm64`, ...)                                                                                                                                                                                                                               |
+| `pid`                 | integer                 | the helper's pid                                                                                                                                                                                                                                                                                             |
+| `instance`            | string                  | 32 lowercase hex characters, random per helper process. A reconnecting client compares it with the previous value: equal means the same helper and all state is preserved; different means a new helper that must be configured again.                                                                       |
+| `session`             | integer                 | 1 for the first session of this helper process, incremented for each later one                                                                                                                                                                                                                               |
+| `auth.model`          | string (open)           | `unix_peer_uid` or `windows_pipe_sid`                                                                                                                                                                                                                                                                        |
+| `auth.privilege`      | string (open)           | `root`, `capabilities` or `elevated`                                                                                                                                                                                                                                                                         |
+| `auth.authorized_uid` | integer                 | present on Linux and macOS                                                                                                                                                                                                                                                                                   |
+| `auth.authorized_sid` | string                  | present on Windows                                                                                                                                                                                                                                                                                           |
+| `capabilities`        | array of strings (open) | optional features of this helper, section 5.3                                                                                                                                                                                                                                                                |
+| `limits`              | object                  | the constants of section 1.5; clients MUST use these values rather than their own                                                                                                                                                                                                                            |
+| `capture.available`   | boolean                 | `false` when `platform.CheckDriver` failed at start (no `/dev/net/tun`, no `wintun.dll`); `on` will fail with `unsupported_platform` but stats still work                                                                                                                                                    |
+| `capture.error`       | string or null          | the driver check's message when `available` is false                                                                                                                                                                                                                                                         |
 
 Errors:
 
@@ -1665,9 +1669,9 @@ If the helper dies without running 10.4 (kill -9, panic, power loss of the proce
   or else `/run/wrappers/bin/pkexec` (NixOS), never a lookup on `PATH`; with neither present the launch
   fails as `not_installed`. When the helper lies on a FUSE mount (an AppImage's runtime mounts it as
   the user without `allow_other`, so root cannot open it and `pkexec` would exit 127 before asking),
-  the client first copies it to `$XDG_RUNTIME_DIR/lychee-helper/lychee-netd-<version>`, or else to
-  `$XDG_CACHE_HOME/lychee/helper` (by default `~/.cache/lychee/helper`), and gives `pkexec` that copy
-  (`src/main/network/merge/linuxStage.ts`). Each part of the directory is created one at a time, never
+  the client first copies it to `$XDG_RUNTIME_DIR/lychee-helper/lychee-netd-<helper version>`, or
+  else to `$XDG_CACHE_HOME/lychee/helper` (by default `~/.cache/lychee/helper`), and gives `pkexec`
+  that copy (`src/main/network/merge/linuxStage.ts`). Each part of the directory is created one at a time, never
   through a symlink, and must belong to root or the user and must not be writable by group or others
   unless it is sticky; a root-owned part whose group is gid 0 may be group-writable. Otherwise
   another member of a shared group could rename a part while the polkit prompt is open and put their
@@ -1676,9 +1680,9 @@ If the helper dies without running 10.4 (kill -9, panic, power loss of the proce
 writable by other users`) rules that directory out, as does a FUSE or `noexec` mount, and the
   client tries the next one; the launch fails, with each directory's reason, only when none is
   usable. The copy is written under a temporary name opened with `O_EXCL`, renamed into place, and
-  kept only if its SHA-256 equals the bundled helper's and its `version` is Lychee's. The trust
-  model is unchanged (section 3.6). A `pkexec` that still prints `Error accessing …` is reported as
-  `unavailable`, not as a refused password: asking again would not help. The launch returns about
+  kept only if its SHA-256 equals the bundled helper's and its `version` is the one Lychee was built
+  with. The trust model is unchanged (section 3.6). A `pkexec` that still prints `Error accessing …`
+  is reported as `unavailable`, not as a refused password: asking again would not help. The launch returns about
   1 s after starting `pkexec`, while its polkit prompt may still be up, and the helper makes its
   control socket only once someone answers. So while `pkexec` runs and nothing of the new helper is
   at the control path (no socket, a stale one nobody accepts on, or another account's), the client
@@ -1692,10 +1696,13 @@ writable by other users`) rules that directory out, as does a FUSE or `noexec` m
   250 ms). The capability launch never prompts and gets no such wait.
 - macOS: launching never prompts. The client checks the install first (section 3.3): the helper and
   its parent directories root-owned and not writable by others, else "helper not installed";
-  `lychee-netd version` of the installed copy equal to Lychee's, else "helper out of date"; and
-  `sudo -n -l` for the exact command line, else "helper not installed". Then it runs exactly
+  `lychee-netd version` of the installed copy equal to the helper version Lychee was built with,
+  else "helper out of date"; and `sudo -n -l` for the exact command line, else "helper not
+  installed". Then it runs exactly
   `sudo -n /Library/PrivilegedHelperTools/gg.tame.lychee.netd serve --control /var/run/lychee-netd/netd.sock`.
-  After `hello`, `helper_version` must equal Lychee's version as well. When the user has just
+  After `hello`, `helper_version` must equal that version as well. The version is a hash of the
+  helper's source, so a Lychee update that leaves the helper alone keeps the installed copy and
+  asks for nothing, and one that changes it finds the copy out of date. When the user has just
   switched Combine connections on, "helper not installed" or "out of date" runs the one-time setup of
   section 3.3 at once (one administrator prompt) and launches again; otherwise the Network page
   offers "Set up network helper" or "Update network helper". A Lychee that starts with combining
@@ -1720,11 +1727,22 @@ writable by other users`) rules that directory out, as does a FUSE or `noexec` m
   start, without elevation, the client checks the folder's and files' owner and access entries, the
   SHA-256 of `lychee-netd.exe` and `wintun.dll` against the hashes recorded in the build
   (`out/main/netd-helper.json` in `app.asar`), and that the registered task is the one Lychee would
-  register. A missing or unreadable install is "helper not installed" and a different hash or task is
-  "helper out of date"; either offers one UAC prompt that runs the elevated install: stop the helper
-  running from the folder, copy the three files into the folder while only SYSTEM and Administrators
-  can open it, check the copies' hashes and WireGuard LLC's signature on `wintun.dll`, grant Users read
-  and execute, register the task and read it back. A check that cannot run at all (PowerShell blocked,
+  register. The helper is built with the Go release `go.mod` pins, the build environment
+  `scripts/netd-version.mjs` pins and `-trimpath`, so the same helper source, checked out with the
+  same line endings, gives the same `lychee-netd.exe` (two builds of one source, from checkouts at
+  different paths and the second with an empty Go build cache, were byte-identical for
+  `windows/amd64`, `darwin/arm64` and `linux/amd64`), and a Lychee update that leaves the helper
+  alone matches the installed hash and needs no UAC prompt either. A checkout with CRLF line endings
+  (`core.autocrlf`) has the same helper version but builds other bytes, because Go's build ID hashes
+  the source files as they are; Windows releases are all built by the release workflow's
+  `windows-latest` job, and a helper built from a checkout with other line endings than the
+  installed one's costs one UAC prompt. A missing or unreadable install is "helper not
+  installed" and a different hash or task is "helper out of date" (when a different `lychee-netd.exe`
+  reports another version, the message names it and the helper version Lychee was built with);
+  either offers one UAC prompt that runs the elevated install: stop the helper running from the
+  folder, copy the three files into the folder while only SYSTEM and Administrators can open it,
+  check the copies' hashes and WireGuard LLC's signature on `wintun.dll`, grant Users read and
+  execute, register the task and read it back. A check that cannot run at all (PowerShell blocked,
   Constrained Language Mode, `schtasks` failing) is reported as unavailable ("the network helper's
   setup cannot be checked") and never answered with a UAC prompt. Connect to the pipe with retries for
   up to 30 s (wintun loading and elevation take time), verify the server SID (section 2.4 rule 6) and
@@ -2175,7 +2193,7 @@ Client to helper lines are marked `>`; helper to client lines `<`. Each line is 
 
 ```
 > {"id":1,"cmd":"hello","args":{"protocol":[1],"client":"lychee","client_version":"0.2.0"}}
-< {"id":1,"ok":true,"result":{"protocol":1,"helper_version":"0.2.0","os":"darwin","arch":"arm64","pid":5120,"instance":"3f9c2a7e5b1d4c6a8e0f1a2b3c4d5e6f","session":1,"auth":{"model":"unix_peer_uid","privilege":"root","authorized_uid":501},"capabilities":["link_counters","keep_adapter_on_off"],"limits":{"max_frame":65536,"max_in_flight":16,"hello_timeout_ms":5000,"grace_ms":10000,"startup_timeout_ms":30000,"stats_interval_ms":{"min":250,"max":5000,"default":1000},"weight":{"min":0.05,"max":100}},"capture":{"available":true,"error":null}}}
+< {"id":1,"ok":true,"result":{"protocol":1,"helper_version":"netd-5a1c7e3f9b20","os":"darwin","arch":"arm64","pid":5120,"instance":"3f9c2a7e5b1d4c6a8e0f1a2b3c4d5e6f","session":1,"auth":{"model":"unix_peer_uid","privilege":"root","authorized_uid":501},"capabilities":["link_counters","keep_adapter_on_off"],"limits":{"max_frame":65536,"max_in_flight":16,"hello_timeout_ms":5000,"grace_ms":10000,"startup_timeout_ms":30000,"stats_interval_ms":{"min":250,"max":5000,"default":1000},"weight":{"min":0.05,"max":100}},"capture":{"available":true,"error":null}}}
 < {"event":"state","seq":1,"data":{"ts":1760000000000,"state":"off","state_since":1759999999500,"error":null,"capture":{"available":true,"error":null},"autopause":{"enabled":true,"status":"manual_off"},"ipv6":{"mode":"auto","effective":"refused","detail":"auto: refused, apps fall back to IPv4 so every adapter is used (not every adapter has IPv6)"},"tun":{"name":"utun5","open":true}}}
 > {"id":2,"cmd":"subscribe","args":{"interval_ms":1000}}
 < {"id":2,"ok":true,"result":{"interval_ms":1000}}

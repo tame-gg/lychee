@@ -13,7 +13,7 @@ import { userInfo } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
-import { SELF_CONFLICT_MESSAGE } from '../../../shared/mergeMessages'
+import { SELF_CONFLICT_MESSAGE, helperOutOfDateMessage } from '../../../shared/mergeMessages'
 import type { MergeStatus } from '../../../shared/types'
 import { needsStaging, stageHelper } from './linuxStage'
 import {
@@ -110,7 +110,9 @@ export interface PlatformLauncher {
 export interface HelperEnvironment {
   platform: NodeJS.Platform
   arch: string
-  version: string
+  // The only `lychee-netd version` this Lychee runs: the helper it was built with
+  // (__NETD_VERSION__), not Lychee's own version.
+  helperVersion: string
   packaged: boolean
   resourcesPath: string
   appRoot: string
@@ -628,15 +630,19 @@ export class NativeLauncher implements Launcher {
     if (installed === null) {
       return failed('unavailable', `the network helper at ${binary} could not be run`)
     }
-    if (installed !== this.env.version) {
+    if (installed !== this.env.helperVersion) {
       const fallback =
         binary !== bundled && bundled && existsSync(bundled)
           ? await this.reportedVersion(bundled)
           : null
-      if (fallback !== this.env.version) {
+      if (fallback !== this.env.helperVersion) {
         return failed(
           'out_of_date',
-          `the installed network helper is version ${installed}, Lychee is ${this.env.version}`
+          helperOutOfDateMessage(
+            installed,
+            this.env.helperVersion,
+            binary === bundled ? 'bundled' : 'installed'
+          )
         )
       }
       this.log(`${binary} is version ${installed}; using the packaged copy ${bundled}`)
@@ -658,7 +664,12 @@ export class NativeLauncher implements Launcher {
     let target = binary
     if (needsStaging(binary, this.env.env)) {
       try {
-        target = await stageHelper(binary, this.env.version, this.env.env, this.reportedVersion)
+        target = await stageHelper(
+          binary,
+          this.env.helperVersion,
+          this.env.env,
+          this.reportedVersion
+        )
       } catch (error) {
         return failed(
           'unavailable',
@@ -687,10 +698,10 @@ export class NativeLauncher implements Launcher {
     if (installed === null) {
       return failed('not_installed', `the network helper at ${MAC_HELPER} could not be run`)
     }
-    if (installed !== this.env.version) {
+    if (installed !== this.env.helperVersion) {
       return failed(
         'out_of_date',
-        `the installed network helper is version ${installed}, Lychee is ${this.env.version}`
+        helperOutOfDateMessage(installed, this.env.helperVersion, 'installed')
       )
     }
     if (!(await this.ruleAccepted())) {
@@ -709,16 +720,23 @@ export class NativeLauncher implements Launcher {
   private async installDarwin(): Promise<InstallResult> {
     const location = helperLocation(this.env)
     if ('kind' in location) return location
+    const bundled = location.bundled ?? location.binary
+    // A package carries the helper it was built with (scripts/check-netd-package.mjs), but a
+    // development build carries build/netd's, which `npm run dev` does not rebuild, so it can be
+    // older than the source Lychee was built from. Installing it would take the password for a
+    // copy the next launch refuses as out of date. A helper that cannot be run here is installed
+    // as before, and the launch checks the installed copy.
+    const found = await this.reportedVersion(bundled)
+    if (found !== null && found !== this.env.helperVersion) {
+      return failed('unavailable', helperOutOfDateMessage(found, this.env.helperVersion, 'bundled'))
+    }
     let script: string
     try {
-      script = macSetupShellScript({
-        user: userInfo().username,
-        bundled: location.bundled ?? location.binary
-      })
+      script = macSetupShellScript({ user: userInfo().username, bundled })
     } catch (error) {
       return failed('unavailable', `cannot set up the network helper: ${describe(error)}`)
     }
-    this.log(`setting up the network helper ${this.env.version} at ${MAC_HELPER}`)
+    this.log(`setting up the network helper ${this.env.helperVersion} at ${MAC_HELPER}`)
     const refused = adminFailure(await this.runAsAdmin(script), 'setting up the network helper')
     if (refused) return refused
     if (!(await this.ruleAccepted())) {

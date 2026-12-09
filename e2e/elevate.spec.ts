@@ -62,7 +62,7 @@ function environment(overrides: Partial<HelperEnvironment>): HelperEnvironment {
   return {
     platform: 'linux',
     arch: 'x64',
-    version: '0.2.0',
+    helperVersion: 'netd-0123456789ab',
     packaged: false,
     resourcesPath: '/nonexistent/resources',
     appRoot: '/nonexistent/app',
@@ -102,6 +102,30 @@ test.describe('helperLocation', () => {
     writeFileSync(packaged, '', { mode: 0o755 })
     const env = environment({ packaged: true, resourcesPath: join(root, 'resources') })
     expect(helperLocation(env)).toEqual({ binary: packaged, bundled: packaged })
+  })
+
+  test('a Linux helper of another version names the copy it checked', async () => {
+    const binary = join(root, 'build', 'netd', 'linux-arm64', 'lychee-netd')
+    mkdirSync(join(root, 'build', 'netd', 'linux-arm64'), { recursive: true })
+    writeFileSync(binary, '', { mode: 0o755 })
+    const asked: string[] = []
+    const launcher = new NativeLauncher(environment({ arch: 'arm64', appRoot: root }), () => {}, {
+      reportedVersion: async (path) => {
+        asked.push(path)
+        return 'netd-a1b2c3d4e5f6'
+      },
+      pkexec: () => {
+        throw new Error('nothing starts a helper of another version')
+      }
+    })
+    // A development build carries build/netd's copy, which nothing installed.
+    expect(await launcher.launch()).toEqual({
+      kind: 'failed',
+      status: 'out_of_date',
+      message:
+        'the bundled network helper is version netd-a1b2c3d4e5f6; this Lychee needs netd-0123456789ab'
+    })
+    expect(asked).toEqual([binary])
   })
 
   test('a Linux helper this user may not execute is passed over', () => {
@@ -279,7 +303,7 @@ test.describe('pkexec', () => {
         [
           '#!/bin/bash',
           'case $1 in',
-          "  version) echo 'lychee-netd 0.2.0' ;;",
+          "  version) echo 'lychee-netd netd-0123456789ab' ;;",
           "  serve) echo 'error: the network helper needs root' >&2; exit 3 ;;",
           'esac'
         ].join('\n'),
@@ -331,7 +355,7 @@ test.describe('pkexec', () => {
         [
           '#!/bin/bash',
           'case $1 in',
-          "  version) echo 'lychee-netd 0.2.0' ;;",
+          "  version) echo 'lychee-netd netd-0123456789ab' ;;",
           `  serve) ${serve} ;;`,
           'esac'
         ].join('\n')
@@ -439,7 +463,7 @@ test.describe('pkexec', () => {
       })
       const [staged, ...rest] = readFileSync(join(root, 'fixed-argv'), 'utf8').trim().split(' ')
       expect(staged.startsWith(appdir)).toBe(false)
-      expect(staged).toBe(join(root, 'run', 'lychee-helper', 'lychee-netd-0.2.0'))
+      expect(staged).toBe(join(root, 'run', 'lychee-helper', 'lychee-netd-netd-0123456789ab'))
       expect(rest).toEqual(['serve', '--control', LINUX_ROOT_CONTROL])
       expect(readFileSync(staged)).toEqual(readFileSync(helper))
     })
@@ -461,7 +485,7 @@ test.describe('staging the helper outside an AppImage', () => {
   test.skip(process.platform === 'win32', 'the copy is checked with Unix owners and modes')
   let root: string
   let source: string
-  const version = async (): Promise<string> => '0.2.0'
+  const version = async (): Promise<string> => 'netd-0123456789ab'
   const rootMount = '1 0 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n'
 
   test.beforeEach(() => {
@@ -507,31 +531,31 @@ test.describe('staging the helper outside an AppImage', () => {
   test('the copy is byte for byte the helper, 0755 in a 0700 $XDG_RUNTIME_DIR/lychee-helper', async () => {
     const dir = join(root, 'run', 'lychee-helper')
     mkdirSync(dir, { mode: 0o755 })
-    writeFileSync(join(dir, 'lychee-netd-0.1.0'), 'the copy of an older version')
+    writeFileSync(join(dir, 'lychee-netd-netd-a1b2c3d4e5f6'), 'the copy of an older version')
     const asked: string[] = []
     const staged = await stageHelper(
       source,
-      '0.2.0',
+      'netd-0123456789ab',
       { XDG_RUNTIME_DIR: join(root, 'run') },
       async (binary) => {
         asked.push(binary)
-        return '0.2.0'
+        return 'netd-0123456789ab'
       },
       rootMount
     )
-    expect(staged).toBe(join(dir, 'lychee-netd-0.2.0'))
+    expect(staged).toBe(join(dir, 'lychee-netd-netd-0123456789ab'))
     expect(readFileSync(staged)).toEqual(readFileSync(source))
     expect(lstatSync(staged).mode & 0o777).toBe(0o755)
     expect(statSync(dir).mode & 0o777).toBe(0o700)
-    expect(readdirSync(dir)).toEqual(['lychee-netd-0.2.0'])
+    expect(readdirSync(dir)).toEqual(['lychee-netd-netd-0123456789ab'])
     expect(asked).toEqual([staged])
   })
 
   test('a runtime directory mounted noexec falls back to the cache directory', async () => {
     const noexec = `${rootMount}2 1 0:30 / ${join(root, 'run')} rw,nosuid,nodev,noexec - tmpfs tmpfs rw\n`
     const env = { XDG_RUNTIME_DIR: join(root, 'run'), XDG_CACHE_HOME: join(root, 'cache') }
-    const staged = await stageHelper(source, '0.2.0', env, version, noexec)
-    expect(staged).toBe(join(root, 'cache', 'lychee', 'helper', 'lychee-netd-0.2.0'))
+    const staged = await stageHelper(source, 'netd-0123456789ab', env, version, noexec)
+    expect(staged).toBe(join(root, 'cache', 'lychee', 'helper', 'lychee-netd-netd-0123456789ab'))
     expect(statSync(join(root, 'cache', 'lychee', 'helper')).mode & 0o777).toBe(0o700)
     expect(readFileSync(staged)).toEqual(readFileSync(source))
   })
@@ -544,18 +568,18 @@ test.describe('staging the helper outside an AppImage', () => {
     mkdirSync(cache)
     chmodSync(cache, 0o775)
     const env = { XDG_RUNTIME_DIR: join(root, 'run'), XDG_CACHE_HOME: cache }
-    await expect(stageHelper(source, '0.2.0', env, version, noexec)).rejects.toThrow(
+    await expect(stageHelper(source, 'netd-0123456789ab', env, version, noexec)).rejects.toThrow(
       `${cache} is writable by other users`
     )
     expect(existsSync(join(cache, 'lychee'))).toBe(false)
     chmodSync(cache, 0o777)
-    await expect(stageHelper(source, '0.2.0', env, version, noexec)).rejects.toThrow(
+    await expect(stageHelper(source, 'netd-0123456789ab', env, version, noexec)).rejects.toThrow(
       `${cache} is writable by other users`
     )
     // The sticky bit lets only an entry's owner rename it, as in /tmp.
     chmodSync(cache, 0o1777)
-    const staged = await stageHelper(source, '0.2.0', env, version, noexec)
-    expect(staged).toBe(join(cache, 'lychee', 'helper', 'lychee-netd-0.2.0'))
+    const staged = await stageHelper(source, 'netd-0123456789ab', env, version, noexec)
+    expect(staged).toBe(join(cache, 'lychee', 'helper', 'lychee-netd-netd-0123456789ab'))
   })
 
   test('group write is allowed only on a sticky directory or one of root and group 0', () => {
@@ -576,19 +600,23 @@ test.describe('staging the helper outside an AppImage', () => {
   test('a link, a FUSE directory, a wrong version or an odd version name is refused', async () => {
     const env = { XDG_RUNTIME_DIR: join(root, 'run') }
     symlinkSync(join(root, 'mount'), join(root, 'run', 'lychee-helper'))
-    await expect(stageHelper(source, '0.2.0', env, version, rootMount)).rejects.toThrow(
+    await expect(stageHelper(source, 'netd-0123456789ab', env, version, rootMount)).rejects.toThrow(
       /lychee-helper is a symbolic link/
     )
     rmSync(join(root, 'run', 'lychee-helper'))
     const fuse = `${rootMount}2 1 0:30 / ${join(root, 'run')} rw - fuse.gocryptfs crypt rw\n`
-    await expect(stageHelper(source, '0.2.0', env, version, fuse)).rejects.toThrow(/FUSE/)
-    await expect(stageHelper(source, '0.2.0', env, async () => '0.1.9', rootMount)).rejects.toThrow(
-      /reports version 0\.1\.9, not 0\.2\.0/
+    await expect(stageHelper(source, 'netd-0123456789ab', env, version, fuse)).rejects.toThrow(
+      /FUSE/
     )
-    expect(existsSync(join(root, 'run', 'lychee-helper', 'lychee-netd-0.2.0'))).toBe(false)
-    await expect(stageHelper(source, '../0.2.0', env, version, rootMount)).rejects.toThrow(
-      /file name/
+    await expect(
+      stageHelper(source, 'netd-0123456789ab', env, async () => '0.1.9', rootMount)
+    ).rejects.toThrow(/reports version 0\.1\.9, not netd-0123456789ab/)
+    expect(existsSync(join(root, 'run', 'lychee-helper', 'lychee-netd-netd-0123456789ab'))).toBe(
+      false
     )
+    await expect(
+      stageHelper(source, '../netd-0123456789ab', env, version, rootMount)
+    ).rejects.toThrow(/file name/)
   })
 })
 
@@ -780,7 +808,7 @@ test.describe('the macOS launcher', () => {
       },
       reportedVersion: async (binary) => {
         calls.versions.push(binary)
-        return options.version === undefined ? '0.2.0' : options.version
+        return options.version === undefined ? 'netd-0123456789ab' : options.version
       },
       pkexec: () => {
         throw new Error('pkexec is not used on macOS')
@@ -813,11 +841,12 @@ test.describe('the macOS launcher', () => {
   })
 
   test('a helper of another version is out of date, before sudo is asked', async () => {
-    const { launcher, calls } = mac({ version: '0.1.0' })
+    const { launcher, calls } = mac({ version: 'netd-a1b2c3d4e5f6' })
     expect(await launcher.launch()).toEqual({
       kind: 'failed',
       status: 'out_of_date',
-      message: 'the installed network helper is version 0.1.0, Lychee is 0.2.0'
+      message:
+        'the installed network helper is version netd-a1b2c3d4e5f6; this Lychee needs netd-0123456789ab'
     })
     expect(calls).toEqual({ admin: [], sudo: [], versions: [MAC_HELPER] })
   })
@@ -863,6 +892,22 @@ test.describe('the macOS launcher', () => {
       status: 'unavailable',
       message: expect.stringContaining('/etc/sudoers.d')
     })
+    // A bundled helper that cannot be run here is installed as before; the launch checks the copy.
+    const unknown = mac({ version: null })
+    expect(await unknown.launcher.install?.()).toEqual({ kind: 'installed' })
+    expect(unknown.calls.versions).toEqual([bundled])
+  })
+
+  // A development build's build/netd copy can be older than the source Lychee was built from.
+  test('a bundled helper of another version is refused before the prompt', async () => {
+    const { launcher, calls } = mac({ version: 'netd-a1b2c3d4e5f6' })
+    expect(await launcher.install?.()).toEqual({
+      kind: 'failed',
+      status: 'unavailable',
+      message:
+        'the bundled network helper is version netd-a1b2c3d4e5f6; this Lychee needs netd-0123456789ab'
+    })
+    expect(calls).toEqual({ admin: [], sudo: [], versions: [bundled] })
   })
 
   test('uninstall runs the remove script behind one prompt', async () => {
@@ -975,7 +1020,7 @@ test.describe('the Windows launcher', () => {
     const seen: string[] = []
     const windows: PlatformLauncher = {
       launch: async (helper, env) => {
-        seen.push(`launch ${helper} ${env.version}`)
+        seen.push(`launch ${helper} ${env.helperVersion}`)
         return { kind: 'failed', status: 'not_installed', message: 'not installed yet' }
       },
       install: async (helper) => {
@@ -997,7 +1042,7 @@ test.describe('the Windows launcher', () => {
     expect(await launcher.install?.()).toEqual({ kind: 'installed' })
     expect(await launcher.uninstall?.()).toEqual({ kind: 'removed' })
     expect(await launcher.existing()).toEqual([{ path: '\\\\.\\pipe\\lychee-netd-S-1-5-21-1' }])
-    expect(seen).toEqual([`launch ${binary} 0.2.0`, `install ${binary}`, 'uninstall'])
+    expect(seen).toEqual([`launch ${binary} netd-0123456789ab`, `install ${binary}`, 'uninstall'])
     const arm = new NativeLauncher(windowsEnv({ arch: 'arm64' }), () => {}, { windows })
     expect(await arm.launch()).toMatchObject({
       status: 'unsupported',

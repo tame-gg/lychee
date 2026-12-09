@@ -11,3 +11,15 @@ export const SELF_CONFLICT_MESSAGE =
  * off for it, since only that account's Lychee can stop it. */
 export const OTHER_USER_MESSAGE =
   'Lychee is already combining connections for another user on this computer'
+
+/** The message for a network helper that reports version `found` to a Lychee built with the
+ * helper of version `needed`: `netd-` and 12 hex digits of a hash of the helper's source
+ * (scripts/netd-version.mjs). Lychee runs no helper of another version, whatever `found` is.
+ * `copy` names the copy checked before any start: the installed one, or the one Lychee carries. */
+export function helperOutOfDateMessage(
+  found: string,
+  needed: string,
+  copy?: 'installed' | 'bundled'
+): string {
+  return `the ${copy ? `${copy} ` : ''}network helper is version ${found}; this Lychee needs ${needed}`
+}

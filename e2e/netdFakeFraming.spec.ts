@@ -375,7 +375,7 @@ test.describe('handshake and sessions (12.3)', () => {
     const result = resultOf(hello.response)
     expect(result).toEqual({
       protocol: 1,
-      helper_version: '0.2.0',
+      helper_version: 'netd-5a1c7e3f9b20',
       os: 'darwin',
       arch: 'arm64',
       pid: 5120,

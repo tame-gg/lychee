@@ -459,12 +459,12 @@ export function NetworkScreen(): React.JSX.Element {
             )}
             <p>
               It stays off until you switch Combine connections on. On Mac, setting up the network
-              helper the first time asks for an administrator password, and so does updating it
-              after each Lychee update. Windows asks the same way, through a User Account Control
-              prompt; Windows on ARM is not supported yet. The Linux AppImage asks each time Lychee
-              starts the helper; Linux deb and rpm installs need nothing extra once you are in the
-              lychee group. You can say no. Combining stays off, and Lychee’s downloads are
-              unchanged.
+              helper the first time asks for an administrator password, and a Lychee update asks
+              again only when it changes the network helper. Windows asks the same way, through a
+              User Account Control prompt; Windows on ARM is not supported yet. The Linux AppImage
+              asks each time Lychee starts the helper; Linux deb and rpm installs need nothing extra
+              once you are in the lychee group. You can say no. Combining stays off, and Lychee’s
+              downloads are unchanged.
             </p>
             <p>
               While combining is on, closing the window keeps Lychee in the tray. Switch Combine
