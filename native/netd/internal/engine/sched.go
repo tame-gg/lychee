@@ -30,13 +30,26 @@ func (l linkState) String() string {
 	return [...]string{"checking", "up", "no internet"}[l]
 }
 
-type slotAddr struct{ ip4, ip6 net.IP }
+// slotAddr is what a slot's sockets use: its addresses and the index of the
+// interface they are bound to. Update replaces it as a whole and never changes
+// one in place, so a dial or probe that loads it once gets an address and an
+// index that belong together, even while Update runs.
+type slotAddr struct {
+	ip4, ip6 net.IP
+	index    int
+}
+
+func (a *slotAddr) ip(f Family) net.IP {
+	if f == Fam6 {
+		return a.ip6
+	}
+	return a.ip4
+}
 
 type Slot struct {
-	Name  string
-	Index int
-	key   string
-	addr  atomic.Pointer[slotAddr]
+	Name string
+	key  string
+	addr atomic.Pointer[slotAddr]
 
 	active, total, failed atomic.Int64
 	actF                  [2]atomic.Int64
@@ -58,13 +71,12 @@ type Slot struct {
 	linkPrimed              bool
 }
 
-func (sl *Slot) ip(f Family) net.IP {
-	a := sl.addr.Load()
-	if f == Fam6 {
-		return a.ip6
-	}
-	return a.ip4
-}
+func (sl *Slot) ip(f Family) net.IP { return sl.addr.Load().ip(f) }
+
+// ifindex is the interface index the slot's sockets are bound to now. It can
+// change while the slot lives (see Update), so callers read it when they use
+// it rather than keeping it.
+func (sl *Slot) ifindex() int { return sl.addr.Load().index }
 
 type SlotStats struct {
 	Name              string
@@ -83,15 +95,16 @@ type SlotStats struct {
 }
 
 type Scheduler struct {
-	mu    sync.Mutex
-	slots []*Slot
-	auto  bool
-	now   func() time.Time
+	mu     sync.Mutex
+	slots  []*Slot
+	auto   bool
+	now    func() time.Time
+	octets func(idx int) (in, out uint64, ok bool)
 }
 
-func NewScheduler(nics []nics.Nic) *Scheduler {
-	s := &Scheduler{now: time.Now}
-	s.Update(nics)
+func NewScheduler(ns []nics.Nic) *Scheduler {
+	s := &Scheduler{now: time.Now, octets: nics.Octets}
+	s.Update(ns)
 	return s
 }
 
@@ -109,6 +122,7 @@ func normAddr(n nics.Nic) *slotAddr {
 	if n.IP6 != nil && n.IP6.To4() == nil {
 		a.ip6 = n.IP6
 	}
+	a.index = n.Index
 	return a
 }
 
@@ -128,7 +142,7 @@ func (s *Scheduler) Update(nics []nics.Nic) {
 			}
 		}
 		if found == nil {
-			sl := &Slot{Name: n.Name, Index: n.Index, key: n.Name, weight: [2]float64{n.Weight, n.Weight}, present: true}
+			sl := &Slot{Name: n.Name, key: n.Name, weight: [2]float64{n.Weight, n.Weight}, present: true}
 			sl.addr.Store(na)
 			s.slots = append(s.slots, sl)
 			continue
@@ -144,7 +158,18 @@ func (s *Scheduler) Update(nics []nics.Nic) {
 		if !old.ip6.Equal(na.ip6) {
 			found.state[Fam6] = stateUnknown
 		}
-		if !old.ip4.Equal(na.ip4) || !old.ip6.Equal(na.ip6) {
+		// An adapter that is back under the same name can have a new
+		// interface index: a USB tether replugged while a flow kept its slot,
+		// or any adapter gone and back between two rescans. What the slot
+		// learned through the old index is about an interface that no longer
+		// exists, so both families are checked again at once, a link-error
+		// cooldown no longer applies, and the link counters start afresh.
+		if old.index != na.index {
+			found.state = [2]linkState{stateUnknown, stateUnknown}
+			found.downUntil = [2]time.Time{}
+			found.linkRateIn, found.linkRateOut, found.linkPrimed = 0, 0, false
+		}
+		if !old.ip4.Equal(na.ip4) || !old.ip6.Equal(na.ip6) || old.index != na.index {
 			found.addr.Store(na)
 		}
 	}
@@ -166,20 +191,28 @@ func (s *Scheduler) Tick(dt time.Duration) {
 	s.mu.Unlock()
 
 	type sample struct {
+		idx     int
 		in, out uint64
 		ok      bool
 	}
 
 	samples := make([]sample, len(slots))
 	for i, sl := range slots {
-		in, out, ok := nics.Octets(sl.Index)
-		samples[i] = sample{in, out, ok}
+		idx := sl.ifindex()
+		in, out, ok := s.octets(idx)
+		samples[i] = sample{idx, in, out, ok}
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sec := dt.Seconds()
 	for i, sl := range slots {
+		if samples[i].idx != sl.ifindex() {
+			// Update gave the slot a new index while the counters were read
+			// without the lock. These are the old interface's, so they must
+			// not prime the new one; the next tick reads the new index.
+			continue
+		}
 		in, out, ok := samples[i].in, samples[i].out, samples[i].ok
 		if !sl.present || !ok {
 			sl.linkRateIn, sl.linkRateOut, sl.linkPrimed = 0, 0, false
@@ -328,6 +361,10 @@ func (s *Scheduler) ReleaseFor(sl *Slot, f Family) {
 func (s *Scheduler) SetState(sl *Slot, f Family, up bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	setState(sl, f, up)
+}
+
+func setState(sl *Slot, f Family, up bool) {
 	if up {
 		sl.state[f] = stateUp
 		sl.downUntil[f] = time.Time{}
