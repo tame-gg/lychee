@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
-import { PE_SUBSYSTEM, checkHelperHash, readPeHeader } from './check-netd-package.mjs'
+import {
+  PE_SUBSYSTEM,
+  checkHelperHash,
+  checkHelperVersion,
+  checkMainBundle,
+  readPeHeader
+} from './check-netd-package.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const windowsHelper = join(root, 'build', 'netd', 'win-x64', 'lychee-netd.exe')
@@ -89,4 +95,59 @@ test('the packaged helper must be unsigned and match the hash in the manifest', 
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('the packaged helper must carry the version in the manifest', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lychee-helper-version-'))
+  try {
+    // A helper for another OS or architecture cannot run here; -X puts its version among its bytes.
+    const binary = join(dir, 'lychee-netd')
+    writeFileSync(binary, Buffer.concat([Buffer.alloc(64), Buffer.from('netd-0123456789ab\0')]))
+    checkHelperVersion(binary, 'netd-0123456789ab', false)
+    assert.throws(
+      () => checkHelperVersion(binary, 'netd-a1b2c3d4e5f6', false),
+      /does not carry version netd-a1b2c3d4e5f6/
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test(
+  'a helper that runs here must report the version in the manifest',
+  { skip: process.platform === 'win32' ? 'the stand-in helper is a shell script' : false },
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lychee-helper-version-'))
+    try {
+      const binary = join(dir, 'lychee-netd')
+      // The version is in the file, but the helper reports another: only its answer counts.
+      writeFileSync(
+        binary,
+        '#!/bin/sh\n# netd-a1b2c3d4e5f6\necho "lychee-netd netd-0123456789ab"\n'
+      )
+      chmodSync(binary, 0o755)
+      checkHelperVersion(binary, 'netd-0123456789ab', true)
+      assert.throws(
+        () => checkHelperVersion(binary, 'netd-a1b2c3d4e5f6', true),
+        /reports version netd-0123456789ab, but out\/main\/netd-helper\.json records netd-a1b2c3d4e5f6/
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+)
+
+test('the main bundle must require the helper the package ships', () => {
+  const bundle = Buffer.from(
+    'const env = { helperVersion: "netd-0123456789ab" };\nconst prefix = "lychee-netd-";\n'
+  )
+  checkMainBundle(bundle, 'netd-0123456789ab')
+  assert.throws(
+    () => checkMainBundle(bundle, 'netd-a1b2c3d4e5f6'),
+    /requires network helper netd-0123456789ab, but the package ships netd-a1b2c3d4e5f6/
+  )
+  assert.throws(
+    () => checkMainBundle(Buffer.from('const prefix = "lychee-netd-";\n'), 'netd-a1b2c3d4e5f6'),
+    /requires network helper of no version/
+  )
 })

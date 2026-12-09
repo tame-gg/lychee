@@ -43,7 +43,10 @@ import {
 import type { FakeNetd } from './netd/fakeNetd'
 import { expect, test as base, type NetdHarness } from './netd/harness'
 
+// Lychee's own version, which hello sends as client_version, and the helper version it was built
+// with, the only one it runs. They differ, so a test that mixes them up fails.
 const VERSION = '0.2.0'
+const HELPER_VERSION = 'netd-0123456789ab'
 
 function wrap(proc: FakeNetdProcess): HelperProcess {
   let exit: HelperExit | null = null
@@ -264,7 +267,7 @@ class ScriptedLauncher implements Launcher {
     this.calls++
     if (typeof outcome === 'object') return outcome
     const proc = await fakeNetdLaunch({
-      helperVersion: VERSION,
+      helperVersion: HELPER_VERSION,
       ...this.options,
       outcome,
       path: this.netd.path,
@@ -314,6 +317,7 @@ const test = base.extend<{ make: (options?: HarnessOptions) => Harness }>({
       const controller = new MergeController({
         launcher,
         version: VERSION,
+        helperVersion: HELPER_VERSION,
         settings: {
           load: async () => stored,
           save: async (settings) => {
@@ -493,7 +497,12 @@ test('turning merging on launches the helper, applies the saved settings and tur
   ])
 
   const state = h.controller.state()
-  expect(state.helper).toMatchObject({ version: VERSION, pid: 5120, os: 'darwin', arch: 'arm64' })
+  expect(state.helper).toMatchObject({
+    version: HELPER_VERSION,
+    pid: 5120,
+    os: 'darwin',
+    arch: 'arm64'
+  })
   expect(state.adapters.map((adapter) => adapter.name)).toEqual(['en0', 'en7'])
   expect(state.ipv6?.mode).toBe('off')
   expect(state.autopause).toEqual({ enabled: false, status: 'disabled' })
@@ -633,13 +642,55 @@ test.describe('launch outcomes', () => {
 
   test('a helper of another version is out of date and is told to quit', async ({ make }) => {
     const h = make()
-    h.launcher.options = { helperVersion: '0.1.0' }
+    h.launcher.options = { helperVersion: 'netd-a1b2c3d4e5f6' }
     await h.controller.start()
     await h.controller.setMerging(true)
     expect(h.status()).toBe('out_of_date')
-    expect(h.controller.state().message).toContain('0.1.0')
-    expect(h.controller.state().message).toContain(VERSION)
+    expect(h.controller.state().message).toBe(
+      `the network helper is version netd-a1b2c3d4e5f6; this Lychee needs ${HELPER_VERSION}`
+    )
     expect((await h.launcher.processes[0].exited).code).toBe(0)
+  })
+
+  // A helper stamped with Lychee's own version, as helpers were before they got versions of their
+  // own, is not the helper this Lychee was built with.
+  test("a helper that reports Lychee's own version is out of date", async ({ make }) => {
+    const h = make()
+    h.launcher.options = { helperVersion: VERSION }
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    expect(h.status()).toBe('out_of_date')
+    expect(h.controller.state().message).toBe(
+      `the network helper is version ${VERSION}; this Lychee needs ${HELPER_VERSION}`
+    )
+  })
+
+  test("hello sends Lychee's own version as client_version, not the helper's", async ({ make }) => {
+    const sent: string[] = []
+    const h = make({
+      connect: (path) => {
+        const socket = createConnection(path)
+        const write = socket.write.bind(socket) as (chunk: unknown, ...rest: unknown[]) => boolean
+        socket.write = ((chunk: unknown, ...rest: unknown[]) => {
+          sent.push(Buffer.from(chunk as Uint8Array).toString('utf8'))
+          return write(chunk, ...rest)
+        }) as Socket['write']
+        return socket
+      }
+    })
+    await h.controller.start()
+    await h.controller.setMerging(true)
+    expect(h.status()).toBe('on')
+    // The client writes one JSON frame per line (spec 4.1).
+    const frames = sent
+      .join('')
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { cmd: string; args?: object })
+    expect(frames.find((frame) => frame.cmd === 'hello')?.args).toMatchObject({
+      client: 'lychee',
+      client_version: VERSION
+    })
   })
 
   test('a helper already taken by another client is unavailable', async ({ make, netd }) => {
@@ -693,7 +744,7 @@ test.describe('a launch whose administrator prompt is still up', () => {
     await sleep(1000)
     expect(h.status()).toBe('starting')
     // The password is typed: the helper starts and makes its control path.
-    await netd.start({ helperVersion: VERSION })
+    await netd.start({ helperVersion: HELPER_VERSION })
     await turningOn
     expect(h.controller.state()).toMatchObject({
       status: 'on',
@@ -749,7 +800,7 @@ test.describe('a launch whose administrator prompt is still up', () => {
     // Switching on again asks again, and that prompt's helper is the one turned on.
     const again = h.controller.setMerging(true)
     await expect.poll(() => h.launcher.calls).toBe(2)
-    await netd.start({ helperVersion: VERSION })
+    await netd.start({ helperVersion: HELPER_VERSION })
     await again
     expect(h.status()).toBe('on')
     expect(prompts[1].kills()).toBe(0)
@@ -795,7 +846,7 @@ test.describe('a launch whose administrator prompt is still up', () => {
     expect(h.status()).toBe('starting')
     // The helper replaces the stale socket once the prompt is answered.
     rmSync(netd.path)
-    await netd.start({ helperVersion: VERSION })
+    await netd.start({ helperVersion: HELPER_VERSION })
     await turningOn
     expect(h.status()).toBe('on')
   })
@@ -1419,7 +1470,7 @@ test.describe('reconnect', () => {
     make,
     netd
   }) => {
-    const running = await netd.start({ helperVersion: VERSION, pid: process.pid })
+    const running = await netd.start({ helperVersion: HELPER_VERSION, pid: process.pid })
     const wrapper = manualProcess(4242)
     const h = make()
     h.launcher.launch = async () => {
@@ -1546,7 +1597,7 @@ test.describe('reattaching', () => {
     netd
   }) => {
     // A live pid, so only the socket going away can end the wait.
-    const old = await netd.start({ helperVersion: '0.1.0', pid: process.pid })
+    const old = await netd.start({ helperVersion: 'netd-a1b2c3d4e5f6', pid: process.pid })
     const quit = old.holdNext('quit')
     const order: string[] = []
     void old.exited.then(() => order.push('old exited'))
@@ -1577,7 +1628,7 @@ test.describe('reattaching', () => {
     make,
     netd
   }) => {
-    const old = await netd.start({ helperVersion: '0.1.0' })
+    const old = await netd.start({ helperVersion: 'netd-a1b2c3d4e5f6' })
     const h = make()
     h.launcher.existing = async () => [{ path: netd.path, connectOnly: true }]
     await h.controller.start()
@@ -1586,7 +1637,7 @@ test.describe('reattaching', () => {
     expect(Date.now() - started).toBeLessThan(1000)
     expect(h.status()).toBe('out_of_date')
     expect(h.controller.state().message).toBe(
-      `the network helper is version 0.1.0, Lychee is ${VERSION}`
+      `the network helper is version netd-a1b2c3d4e5f6; this Lychee needs ${HELPER_VERSION}`
     )
     expect(h.launcher.calls).toBe(0)
     expect((await old.exited).code).toBe(0)
@@ -1597,7 +1648,7 @@ test.describe('reattaching', () => {
     make,
     netd
   }) => {
-    await netd.start({ helperVersion: VERSION })
+    await netd.start({ helperVersion: HELPER_VERSION })
     const holder = await netd.connect()
     await netd.hello(holder)
     const h = make()
@@ -1616,7 +1667,7 @@ test.describe('reattaching', () => {
     make,
     netd
   }) => {
-    const running = await netd.start({ helperVersion: VERSION, pid: process.pid })
+    const running = await netd.start({ helperVersion: HELPER_VERSION, pid: process.pid })
     const h = make({ platform: 'win32' })
     let checks = 0
     h.launcher.existing = async () => [
@@ -1681,7 +1732,7 @@ test.describe('reattaching', () => {
     make,
     netd
   }) => {
-    const running = await netd.start({ helperVersion: VERSION })
+    const running = await netd.start({ helperVersion: HELPER_VERSION })
     // It closes every connection before hello, as while it shuts down: nothing to reattach to.
     running.setRejectPeers(true)
     const h = make()
@@ -1715,7 +1766,7 @@ test.describe('reattaching', () => {
     make,
     netd
   }) => {
-    const running = await netd.start({ helperVersion: VERSION })
+    const running = await netd.start({ helperVersion: HELPER_VERSION })
     running.setRejectPeers(true)
     const h = make()
     h.launcher.existing = async () => [{ path: netd.path }]
@@ -1736,7 +1787,7 @@ test.describe('reattaching', () => {
     make,
     netd
   }) => {
-    const running = await netd.start({ helperVersion: VERSION })
+    const running = await netd.start({ helperVersion: HELPER_VERSION })
     running.setRejectPeers(true)
     const h = make()
     h.launcher.existing = async () => [{ path: netd.path }]
@@ -1787,7 +1838,7 @@ test.describe('reattaching', () => {
       const locked = await lockedSocket(`${netd.path}.locked`)
       try {
         // The last session's helper, closing every connection before hello as while it stops.
-        if (ownHelper) (await netd.start({ helperVersion: VERSION })).setRejectPeers(true)
+        if (ownHelper) (await netd.start({ helperVersion: HELPER_VERSION })).setRejectPeers(true)
         const h = make({ uid: theirs ? uid + 1 : uid })
         // As on Linux: this user's own control path first, then the root helper's.
         h.launcher.existing = async () => [
@@ -1869,7 +1920,7 @@ test.describe('reattaching', () => {
           // The password is typed after the launch returned. By then the last session's helper,
           // which held the lock before it listened, may answer.
           setTimeout(async () => {
-            if (holder === 'answering') await netd.start({ helperVersion: VERSION })
+            if (holder === 'answering') await netd.start({ helperVersion: HELPER_VERSION })
             prompt.end(4)
           }, 200)
           return { kind: 'launched', path: locked.path, process: prompt.process }
@@ -2520,7 +2571,7 @@ test.describe('Set up, Remove and the switch together', () => {
     const stale: FailedLaunch = {
       kind: 'failed',
       status: 'out_of_date',
-      message: 'the installed network helper is version 0.1.0'
+      message: `the installed network helper is version netd-a1b2c3d4e5f6; this Lychee needs ${HELPER_VERSION}`
     }
     h.launcher.launch = async () => {
       h.launcher.calls++

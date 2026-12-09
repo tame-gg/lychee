@@ -141,7 +141,7 @@ async function stageInto(
   dir: string,
   contents: Buffer,
   digest: string,
-  version: string,
+  helperVersion: string,
   uid: number,
   mounts: Mount[],
   reportedVersion: (binary: string) => Promise<string | null>
@@ -154,7 +154,7 @@ async function stageInto(
   if (own.uid !== uid) throw new Error(`${dir} belongs to another user`)
   if ((own.mode & 0o777) !== 0o700) await chmod(dir, 0o700)
 
-  const name = `${STAGE_PREFIX}${version}`
+  const name = `${STAGE_PREFIX}${helperVersion}`
   const target = join(dir, name)
   const temporary = `${target}.tmp`
   await rm(temporary, { force: true })
@@ -183,8 +183,8 @@ async function stageInto(
       throw new Error(`${target} differs from the bundled helper`)
     }
     const reported = await reportedVersion(target)
-    if (reported !== version) {
-      throw new Error(`${target} reports version ${reported ?? 'none'}, not ${version}`)
+    if (reported !== helperVersion) {
+      throw new Error(`${target} reports version ${reported ?? 'none'}, not ${helperVersion}`)
     }
   } catch (error) {
     await rm(target, { force: true }).catch(() => undefined)
@@ -193,15 +193,17 @@ async function stageInto(
   return target
 }
 
+// Copies the helper at `source` where pkexec can open it, named after `helperVersion`, the version
+// the copy must report (the helper this Lychee was built with), and returns the copy's path.
 export async function stageHelper(
   source: string,
-  version: string,
+  helperVersion: string,
   env: NodeJS.ProcessEnv,
   reportedVersion: (binary: string) => Promise<string | null>,
   mountinfo: string = readMountinfo()
 ): Promise<string> {
-  if (!VERSION_NAME.test(version)) {
-    throw new Error(`the version ${JSON.stringify(version)} cannot be part of a file name`)
+  if (!VERSION_NAME.test(helperVersion)) {
+    throw new Error(`the version ${JSON.stringify(helperVersion)} cannot be part of a file name`)
   }
   const uid = process.getuid?.()
   if (uid === undefined) throw new Error('this system has no user ids')
@@ -215,7 +217,7 @@ export async function stageHelper(
   const problems: string[] = []
   for (const dir of dirs) {
     try {
-      return await stageInto(dir, contents, digest, version, uid, mounts, reportedVersion)
+      return await stageInto(dir, contents, digest, helperVersion, uid, mounts, reportedVersion)
     } catch (error) {
       problems.push(reason(error))
     }

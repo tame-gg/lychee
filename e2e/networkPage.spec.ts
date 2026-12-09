@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { mergeTests, test as unit, type Page } from '@playwright/test'
@@ -19,13 +18,10 @@ import type {
 import { test, expect } from './fixtures'
 import type { Sampler } from './netd/fakeNetd'
 import { test as netdTest } from './netd/harness'
+import { HELPER_VERSION } from './netd/helperVersion'
 
 // The Network page (plan step L-6): shown unless turned off, and wired either to the helper (here
 // the fake netd) or to the renderer's own simulation.
-
-const { version } = JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf8')) as {
-  version: string
-}
 
 const sidebarItem = (page: Page): ReturnType<Page['getByRole']> =>
   page
@@ -246,7 +242,7 @@ const helperTest = mergeTests(test, netdTest).extend<{ appEnv: Record<string, st
 helperTest(
   'with the flag on, the page drives the helper: switch, rows, exclusion, errors',
   async ({ lychee, netd }) => {
-    const fake = await netd.start({ helperVersion: version })
+    const fake = await netd.start({ helperVersion: HELPER_VERSION })
     const page = lychee.page
     await openNetworkPage(page)
     await expect(statusWord(page)).toHaveText('Off')
@@ -284,7 +280,7 @@ helperTest(
 helperTest(
   'a change the helper refuses goes back, and the page says why',
   async ({ lychee, netd }) => {
-    await netd.start({ helperVersion: version })
+    await netd.start({ helperVersion: HELPER_VERSION })
     const page = lychee.page
     await openNetworkPage(page)
     await page.getByRole('switch', { name: 'Combine connections' }).click()
@@ -333,7 +329,7 @@ helperTest(
   'each row says how much of that connection is Lychee, from the helper rates',
   async ({ lychee, netd }) => {
     const fake = await netd.start({
-      helperVersion: version,
+      helperVersion: HELPER_VERSION,
       sampler: ({ adapter }) => ({
         link_in_bps: adapter.name === 'en0' ? 400_000 : 250_000,
         link_out_bps: 8_000
@@ -424,7 +420,7 @@ helperTest(
   'a pinned weight, the IPv6 choice and the skip list go through to the helper',
   async ({ lychee, netd }) => {
     const fake = await netd.start({
-      helperVersion: version,
+      helperVersion: HELPER_VERSION,
       skipped: [{ name: 'utun3', reason: 'looks like a virtual/VPN adapter (name)' }]
     })
     const page = lychee.page
@@ -473,7 +469,7 @@ helperTest(
       relayed_in_bps: state === 'on' ? 200_000 : 0,
       active_flows: state === 'on' ? 3 : 0
     })
-    const fake = await netd.start({ helperVersion: version, sampler })
+    const fake = await netd.start({ helperVersion: HELPER_VERSION, sampler })
     const page = lychee.page
     await openNetworkPage(page)
     const repair = page.getByRole('button', { name: 'Repair network settings' })
@@ -516,7 +512,7 @@ helperTest(
     await expect(repair).toBeDisabled()
     await idle()
 
-    const again = await netd.start({ helperVersion: version, sampler })
+    const again = await netd.start({ helperVersion: HELPER_VERSION, sampler })
     await alert.getByRole('button', { name: 'Restart helper' }).click()
     await expect(statusWord(page)).toHaveText('Merging')
     expect(again.connections).toBeGreaterThan(0)
@@ -529,7 +525,7 @@ helperTest(
 helperTest(
   'when the last session’s helper is still stopping, Restart helper tries again',
   async ({ lychee, netd }) => {
-    await netd.start({ helperVersion: version })
+    await netd.start({ helperVersion: HELPER_VERSION })
     const page = lychee.page
     await openNetworkPage(page)
     await expect(statusWord(page)).toHaveText('Off')
@@ -562,7 +558,7 @@ helperTest(
 helperTest(
   'another user’s helper is reported with the switch off and no Restart helper',
   async ({ lychee, netd }) => {
-    await netd.start({ helperVersion: version })
+    await netd.start({ helperVersion: HELPER_VERSION })
     const page = lychee.page
     await openNetworkPage(page)
     await expect(statusWord(page)).toHaveText('Off')

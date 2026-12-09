@@ -165,7 +165,7 @@ export function registerIpcHandlers(
           {
             platform: process.platform,
             arch: process.arch,
-            version: app.getVersion(),
+            helperVersion: __NETD_VERSION__,
             packaged: app.isPackaged,
             resourcesPath: process.resourcesPath,
             appRoot: app.getAppPath(),
@@ -177,6 +177,7 @@ export function registerIpcHandlers(
           { windows: process.platform === 'win32' ? windowsLauncher : undefined }
         ),
     version: app.getVersion(),
+    helperVersion: __NETD_VERSION__,
     readTailscaleStatus: recordedTailscaleStatus(testKnobs.tailscaleStatus),
     settings: {
       load: async () => (await loadSettings()).merge ?? DEFAULT_MERGE_SETTINGS,

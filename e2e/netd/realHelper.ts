@@ -22,6 +22,7 @@ import {
   type MergeTiming
 } from '../../src/main/network/merge/mergeController'
 import type { SocketFactory } from '../../src/main/network/merge/netdClient'
+import { HELPER_VERSION } from './helperVersion'
 
 // Tools for e2e/netdReal.spec.ts, which runs the real lychee-netd with sudo. They build the
 // helper, keep the controller's settings in memory, collect what the controller pushes to the
@@ -30,9 +31,12 @@ import type { SocketFactory } from '../../src/main/network/merge/netdClient'
 // MergeController and NetdClient.
 
 export const REPO_ROOT = join(__dirname, '..', '..')
+// Lychee's own version, which the controller sends as client_version, and the helper version it
+// requires, which build-netd.mjs stamps into the helper it builds from this tree.
 export const VERSION: string = JSON.parse(
   readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')
 ).version
+export { HELPER_VERSION }
 
 // The Linux TUN adapter's fixed name. On macOS the helper gets the next free utun.
 export const LINUX_TUN = 'lychee-netd'
@@ -128,10 +132,13 @@ export async function helperVersion(binary: string): Promise<string | null> {
 }
 
 // Builds the helper for this machine with `node scripts/build-netd.mjs --target <host>`. With
-// LYCHEE_E2E_SKIP_BUILD=1 a helper already built at Lychee's version is used as it is.
+// LYCHEE_E2E_SKIP_BUILD=1 a helper already built from this tree's helper source is used as it is.
 export async function buildHelper(): Promise<string> {
   const binary = bundledHelper()
-  if (process.env.LYCHEE_E2E_SKIP_BUILD === '1' && (await helperVersion(binary)) === VERSION) {
+  if (
+    process.env.LYCHEE_E2E_SKIP_BUILD === '1' &&
+    (await helperVersion(binary)) === HELPER_VERSION
+  ) {
     return binary
   }
   const built = await run(
@@ -145,8 +152,8 @@ export async function buildHelper(): Promise<string> {
     )
   }
   const version = await helperVersion(binary)
-  if (version !== VERSION) {
-    throw new Error(`${binary} reports version ${version ?? 'none'}, Lychee is ${VERSION}`)
+  if (version !== HELPER_VERSION) {
+    throw new Error(`${binary} reports version ${version ?? 'none'}, not ${HELPER_VERSION}`)
   }
   return binary
 }
@@ -157,7 +164,7 @@ export function helperEnvironment(overrides: Partial<HelperEnvironment> = {}): H
   return {
     platform: process.platform,
     arch: process.arch,
-    version: VERSION,
+    helperVersion: HELPER_VERSION,
     packaged: false,
     resourcesPath: join(REPO_ROOT, 'resources'),
     appRoot: REPO_ROOT,
@@ -500,8 +507,8 @@ export interface SessionOptions {
   settings?: Partial<MergeSettings>
   connect?: SocketFactory
   timing?: Partial<MergeTiming>
-  // Lychee's version as the controller reports it; the helper must report the same.
-  version?: string
+  // The helper version the controller requires; the helper must report the same.
+  helperVersion?: string
 }
 
 // One test's controllers and the log of everything they and their launchers said.
@@ -525,7 +532,8 @@ export class Lab {
     const pushes = new PushCollector()
     const controller = new MergeController({
       launcher: recording,
-      version: options.version ?? VERSION,
+      version: VERSION,
+      helperVersion: options.helperVersion ?? HELPER_VERSION,
       settings,
       push: pushes.push,
       log: this.log(name),
