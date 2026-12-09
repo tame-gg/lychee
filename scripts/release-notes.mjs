@@ -34,11 +34,13 @@ const KIND = { new: 'New', faster: 'Faster', improved: 'Improved', fixed: 'Fixed
 // Lychee runs only the network helper, lychee-netd, that it was built with, and the helper's
 // version is a hash of its source (scripts/netd-version.mjs). An update that changes the helper
 // replaces it, and on a Mac that takes one administrator password; the notes of such a release end
-// with this line. The first release that ships the helper explains the prompts in its own entry,
-// and releases before it shipped none, although their trees hold its source.
+// with this line. The first release that ships the helper, v0.1.3, explains the prompts in its own
+// entry, and releases before it shipped none, although their trees hold its source. v0.1.3's
+// helper carries Lychee's version, 0.1.3, as no later helper does, so the release after it always
+// gets the line.
 const FIRST_HELPER_RELEASE = 'v0.1.3'
 const NETD_RELEASE_NOTE =
-  'On Mac, combining connections asks once for an administrator password after this update, to set up or update the network helper. The Linux AppImage asks each time Lychee starts the helper; deb and rpm installs need nothing extra once you are in the `lychee` group, which installing them with `sudo` does from your next login.'
+  'On Mac, combining connections may ask once for an administrator password after this update, to set up or update the network helper. The Linux AppImage asks each time Lychee starts the helper; deb and rpm installs need nothing extra once you are in the `lychee` group, which installing them with `sudo` does from your next login.'
 const root = fileURLToPath(new URL('..', import.meta.url))
 const entry = changelog.find((candidate) => candidate.version === tag)
 if (!entry) {
@@ -114,12 +116,17 @@ function whatsNew() {
   )
 }
 
-// Whether updating to this release can replace the helper a Mac has installed. The working tree is
-// this release (the workflow checks out its tag), and each earlier release is read from its tag. A
-// Mac comes to this release from the latest earlier release that is not a pre-release (no `-` in
-// its version) or from a pre-release since then, so the note goes on when any of those had another
-// helper. The changelog lists releases newest first; without a FIRST_HELPER_RELEASE entry (a test's
-// changelog) no release ships a helper.
+// Whether updating to this release may replace the helper a Mac has installed. The working tree is
+// this release (the workflow checks out its tag), and each earlier release is read from its tag.
+// The line goes on when this helper differs from that of the latest earlier release that is not a
+// pre-release (no `-` in its version), or from that of any pre-release since then, which testers
+// may have; a Mac coming from that stable release is then not asked when only a pre-release had
+// another helper, which is why the line says "may". A Mac that skipped releases is not covered:
+// one still on an older release whose helper differs from this one is asked even when the latest
+// stable release has this helper and these notes lack the line. The release that changed the
+// helper carried it, and comparing with every earlier release would put it on every release,
+// since none after v0.1.3 has v0.1.3's helper. The changelog lists releases newest first; without
+// a FIRST_HELPER_RELEASE entry (a test's changelog) no release ships a helper.
 function replacesHelper() {
   const index = changelog.indexOf(entry)
   const first = changelog.findIndex((candidate) => candidate.version === FIRST_HELPER_RELEASE)
