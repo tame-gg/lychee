@@ -334,6 +334,9 @@ export class MergeController {
       await this.blockForExitNode()
       return
     }
+    // The exit node an earlier switch-on was refused for is gone, so the status follows the
+    // helper again.
+    this.exitNodeBlocked = false
     this.log('merging enabled')
     await this.saveSettings({ ...this.settings, enabled: true })
     await this.enable('merge_interactive')

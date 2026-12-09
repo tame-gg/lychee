@@ -2375,6 +2375,28 @@ test('an active Tailscale exit node refuses to merge and does not start the help
   expect(h.stored().enabled).toBe(false)
 })
 
+test('switching on again once the exit node is off combines and says so', async ({ make }) => {
+  let status: string | null = exitNodeStatus()
+  const h = make({ readTailscaleStatus: async () => status })
+  await h.controller.start()
+  await h.controller.setMerging(true)
+  expect(h.status()).toBe('exit_node')
+  expect(h.stored().enabled).toBe(false)
+
+  // The user turns the exit node off in Tailscale, then the switch back on, as the hint says.
+  status = null
+  await h.controller.setMerging(true)
+  expect(h.launcher.calls).toBe(1)
+  expect(h.launcher.fake.view.state).toBe('on')
+  expect(h.controller.state()).toMatchObject({
+    status: 'on',
+    message: null,
+    helperState: 'on',
+    settings: { enabled: true }
+  })
+  expect(h.pushes.at(-1)?.status).toBe('on')
+})
+
 test('a metered or capped network is left out of merging only when that option is on', async ({
   make
 }) => {
