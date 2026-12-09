@@ -1888,6 +1888,110 @@ test.describe('Set up, Remove and the switch together', () => {
     expect(h.launcher.fake.view.state).toBe('on')
   })
 
+  // A shared prompt that fails ends the same whichever was asked for first, as either would
+  // alone: one prompt, the failure's own status, and the switch off only for a failure the user
+  // has to act on.
+  for (const failure of [
+    { status: 'unavailable', message: 'the setup script failed', enabled: true },
+    { status: 'needs_permission', message: PERMISSION_MESSAGE, enabled: false }
+  ] as const) {
+    for (const switchFirst of [false, true]) {
+      const order = switchFirst ? 'the switch, then Set up' : 'Set up, then the switch'
+      test(`${order}, and the shared prompt ends ${failure.status}: no second prompt`, async ({
+        make
+      }) => {
+        const h = make()
+        const p = prompts(h)
+        const { settled, track } = settlements()
+        await h.controller.start()
+        const ask = [
+          (): Promise<void> => track('setup', h.controller.installHelper()),
+          (): Promise<void> => track('switch', h.controller.setMerging(true))
+        ]
+        if (switchFirst) ask.reverse()
+        const asked = [ask[0]()]
+        await expect.poll(() => p.install.calls).toBe(1)
+        asked.push(ask[1]())
+        await sleep(200)
+        const launches = h.launcher.calls
+        p.install.release({ kind: 'failed', status: failure.status, message: failure.message })
+        await expect.poll(() => settled.length === 2 || p.install.calls > 1).toBe(true)
+        expect(p.install.calls).toBe(1)
+        await Promise.all(asked)
+        await sleep(100)
+        expect(p.events).toEqual(['install start', 'install end'])
+        expect(h.launcher.calls).toBe(launches)
+        expect(h.controller.state()).toMatchObject({
+          status: failure.status,
+          message: failure.message,
+          helper: null,
+          settings: { enabled: failure.enabled }
+        })
+        expect(h.stored().enabled).toBe(failure.enabled)
+        expect(h.pushes.at(-1)).toMatchObject({
+          status: failure.status,
+          message: failure.message,
+          settings: { enabled: failure.enabled }
+        })
+      })
+    }
+  }
+
+  test('Set up, then the switch, and the launch still needs the setup after it: no second prompt', async ({
+    make
+  }) => {
+    const h = make()
+    const p = prompts(h)
+    const stale: FailedLaunch = {
+      kind: 'failed',
+      status: 'out_of_date',
+      message: 'the installed network helper is version 0.1.0'
+    }
+    h.launcher.launch = async () => {
+      h.launcher.calls++
+      return stale
+    }
+    const { settled, track } = settlements()
+    await h.controller.start()
+    const setup = track('setup', h.controller.installHelper())
+    await expect.poll(() => p.install.calls).toBe(1)
+    const turnedOn = track('switch', h.controller.setMerging(true))
+    await sleep(200)
+    p.install.release({ kind: 'installed' })
+    await expect.poll(() => settled.length === 2 || p.install.calls > 1).toBe(true)
+    expect(p.install.calls).toBe(1)
+    await Promise.all([setup, turnedOn])
+    expect(h.launcher.calls).toBe(1)
+    expect(h.controller.state()).toMatchObject({
+      status: 'out_of_date',
+      message: stale.message,
+      settings: { enabled: true }
+    })
+  })
+
+  test('the switch turned off while a switch-on waits for Set up shows no starting after off', async ({
+    make
+  }) => {
+    const h = make()
+    const p = prompts(h)
+    await h.controller.start()
+    const setup = h.controller.installHelper()
+    await expect.poll(() => p.install.calls).toBe(1)
+    const turnedOn = h.controller.setMerging(true)
+    await sleep(100)
+    await h.controller.setMerging(false)
+    const before = h.pushes.length
+    p.install.release({ kind: 'installed' })
+    await Promise.all([setup, turnedOn])
+    await sleep(100)
+    // Set up still ran, and combining did not start.
+    expect(p.installed()).toBe(true)
+    expect(h.launcher.calls).toBe(0)
+    expect(h.pushes.slice(before).map((push) => push.status)).not.toContain('starting')
+    expect(h.pushes.at(-1)).toMatchObject({ status: 'off', settings: { enabled: false } })
+    expect(h.stored().enabled).toBe(false)
+  })
+
   test('the switch turned on while Remove waits for Set up takes effect after the removal', async ({
     make
   }) => {

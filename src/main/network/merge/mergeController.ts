@@ -725,16 +725,26 @@ export class MergeController {
   private async openSession(intent: Intent): Promise<NetdClient | null> {
     // A removal in progress ends first. So does a setup step in progress, so the launch finds
     // what it installed instead of asking for the setup a second time. Neither waits for a start.
+    let shared: InstallResult | null = null
     for (;;) {
-      if (this.removal) await this.removal.catch(() => undefined)
-      else if (this.installing) await this.installing
+      if (this.removal) {
+        // What was installed before a removal is gone after it.
+        shared = null
+        await this.removal.catch(() => undefined)
+      } else if (this.installing) shared = await this.installing
       else break
     }
     if (this.shuttingDown) return null
+    // The setup step this start waited for counts as its own: a failure is reported as if the
+    // start had run it, and the setup is not offered a second time. Repair needs no setup.
+    if (shared?.kind === 'failed' && intent !== 'repair') return this.fail(shared)
+    const find: Intent = shared && intent === 'merge_interactive' ? 'merge' : intent
+    // Switched off while it waited: no 'starting' beside a switch that reads off.
+    if (this.abandoned(intent)) return this.stopStarting()
     this.setStatus('starting', null)
     let attached: Attached | null = null
     if (!this.helper || this.helper.exit) {
-      const ready = await this.findHelper(intent)
+      const ready = await this.findHelper(find)
       if (!ready) return null
       if (ready !== true) attached = ready
     }
