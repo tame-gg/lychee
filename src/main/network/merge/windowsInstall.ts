@@ -189,11 +189,13 @@ export function layoutTaskXml(layout: WindowsHelperLayout, sid: string): string 
 }
 
 // Task Scheduler keeps the parsed definition, not the text it was given, so an export is never the
-// same bytes: it adds the task's URI, indents every element on its own line and may write out
-// settings at their default values. Both sides are therefore reduced to one line per value
+// same bytes: it adds the task's URI, indents every element on its own line, writes some settings
+// out at their default values and leaves others out because they are at it (on windows-latest:
+// AllowHardTerminate, AllowStartOnDemand and Enabled, all true), and writes an empty <Triggers />.
+// Both sides are therefore reduced to one line per value
 // ("Task/Principals/Principal/RunLevel=HighestAvailable", attributes as "path@name=value"), minus
-// what the scheduler adds itself, and the sorted lists must be equal. Any other element, a trigger
-// or a second action included, is a difference. The root's attributes (the schema version) are
+// those lines, and the sorted lists must be equal. Any other element, a trigger inside <Triggers>
+// or a second action included, is a difference, and so is any of those settings at another value. The root's attributes (the schema version) are
 // left out. The elevated install applies the same rule in PowerShell (see canonicalTaskScript).
 export function taskSchedulerAdditions(task: string): { lines: string[]; prefixes: string[] } {
   return {
@@ -211,7 +213,11 @@ export function taskSchedulerAdditions(task: string): { lines: string[]; prefixe
       'Task/Settings/WakeToRun=false',
       'Task/Settings/Priority=7',
       'Task/Settings/DisallowStartOnRemoteAppSession=false',
-      'Task/Settings/UseUnifiedSchedulingEngine=false'
+      'Task/Settings/UseUnifiedSchedulingEngine=false',
+      'Task/Settings/AllowHardTerminate=true',
+      'Task/Settings/AllowStartOnDemand=true',
+      'Task/Settings/Enabled=true',
+      'Task/Triggers='
     ],
     prefixes: ['Task/RegistrationInfo/Date=', 'Task/RegistrationInfo/Author=']
   }

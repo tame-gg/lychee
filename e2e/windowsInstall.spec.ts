@@ -314,6 +314,29 @@ test.describe('the scheduled task', () => {
     )
   })
 
+  test('the export windows-latest writes is still the same task', () => {
+    // Seen on windows-latest: an empty <Triggers />, and the settings left at their default left out.
+    const xml = windowsTaskXml(SID, LAYOUT.exe, LAYOUT.control)
+    const back = exported(xml, LAYOUT.task)
+      .replace('<Principals>', '<Triggers /><Principals>')
+      .replace(/<(AllowHardTerminate|AllowStartOnDemand|Enabled)>true<\/\1>/g, '')
+    expect(back).not.toContain('AllowStartOnDemand')
+    expect(windowsTaskXmlProblem(back, xml, LAYOUT.task)).toBeNull()
+    for (const setting of ['AllowHardTerminate', 'AllowStartOnDemand', 'Enabled']) {
+      const off = xml.replace(`<${setting}>true</${setting}>`, `<${setting}>false</${setting}>`)
+      expect(windowsTaskXmlProblem(off, xml, LAYOUT.task)).toContain(
+        `has Task/Settings/${setting}=false`
+      )
+    }
+    const triggered = back.replace(
+      '<Triggers />',
+      '<Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>'
+    )
+    expect(windowsTaskXmlProblem(triggered, xml, LAYOUT.task)).toContain(
+      'has Task/Triggers/LogonTrigger/Enabled=true'
+    )
+  })
+
   test('anything else in the registered task is a difference', () => {
     const xml = windowsTaskXml(SID, LAYOUT.exe, LAYOUT.control)
     const back = exported(xml, LAYOUT.task)
@@ -332,7 +355,10 @@ test.describe('the scheduled task', () => {
       [`<UserId>${SID}</UserId>`, `<UserId>${OTHER_SID}</UserId>`],
       ['<Hidden>false</Hidden>', '<Hidden>true</Hidden>'],
       [`<URI>${LAYOUT.task}</URI>`, '<URI>\\other</URI>'],
-      ['<AllowStartOnDemand>true</AllowStartOnDemand>', '']
+      [
+        '<AllowStartOnDemand>true</AllowStartOnDemand>',
+        '<AllowStartOnDemand>false</AllowStartOnDemand>'
+      ]
     ]
     for (const [from, to] of changed) {
       expect(back).toContain(from)
@@ -345,7 +371,11 @@ test.describe('the scheduled task', () => {
       windowsTaskXmlProblem(back.replace(/<Hidden>false<\/Hidden>/, '$&$&'), xml, LAYOUT.task)
     ).toBeNull()
     expect(
-      windowsTaskXmlProblem(back.replace(/<Enabled>true<\/Enabled>/, '$&$&'), xml, LAYOUT.task)
+      windowsTaskXmlProblem(
+        back.replace(/<ExecutionTimeLimit>PT0S<\/ExecutionTimeLimit>/, '$&$&'),
+        xml,
+        LAYOUT.task
+      )
     ).toMatch(/repeats a value/)
   })
 })
