@@ -63,7 +63,9 @@ function load(): Promise<Native> {
     return {
       address: (handle) => koffi.address(handle),
       decodePointer: (buffer) => koffi.decode(buffer, 'void *'),
-      decodeWide: (pointer) => String(koffi.decode(pointer, 'char16_t *')),
+      // The NUL-terminated UTF-16 string at `pointer`. Decoding it as 'char16_t *' instead reads the
+      // string's first bytes as another pointer and follows it, which crashes the process.
+      decodeWide: (pointer) => String(koffi.decode(pointer, 'char16_t', -1)),
       createFile: kernel32.func(
         'void * __stdcall CreateFileW(const char16_t *name, uint32_t access, uint32_t share, void *security, uint32_t disposition, uint32_t flags, void *template)'
       ),
