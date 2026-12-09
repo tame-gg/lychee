@@ -1723,11 +1723,16 @@ writable by other users`) rules that directory out, as does a FUSE or `noexec` m
   start, without elevation, the client checks the folder's and files' owner and access entries, the
   SHA-256 of `lychee-netd.exe` and `wintun.dll` against the hashes recorded in the build
   (`out/main/netd-helper.json` in `app.asar`), and that the registered task is the one Lychee would
-  register. The helper is built with the Go release `go.mod` pins and `-trimpath`, so the same helper
-  source gives the same `lychee-netd.exe` (two builds of one source, from checkouts at different paths
-  and the second with an empty Go build cache, were byte-identical for `windows/amd64`,
-  `darwin/arm64` and `linux/amd64`), and a Lychee update that leaves the helper alone matches the
-  installed hash and needs no UAC prompt either. A missing or unreadable install is "helper not
+  register. The helper is built with the Go release `go.mod` pins, the build environment
+  `scripts/netd-version.mjs` pins and `-trimpath`, so the same helper source, checked out with the
+  same line endings, gives the same `lychee-netd.exe` (two builds of one source, from checkouts at
+  different paths and the second with an empty Go build cache, were byte-identical for
+  `windows/amd64`, `darwin/arm64` and `linux/amd64`), and a Lychee update that leaves the helper
+  alone matches the installed hash and needs no UAC prompt either. A checkout with CRLF line endings
+  (`core.autocrlf`) has the same helper version but builds other bytes, because Go's build ID hashes
+  the source files as they are; Windows releases are all built by the release workflow's
+  `windows-latest` job, and a helper built from a checkout with other line endings than the
+  installed one's costs one UAC prompt. A missing or unreadable install is "helper not
   installed" and a different hash or task is "helper out of date" (when a different `lychee-netd.exe`
   reports another version, the message names it and the helper version Lychee was built with);
   either offers one UAC prompt that runs the elevated install: stop the helper running from the

@@ -281,10 +281,10 @@ function runnableHere(platform, arch) {
 }
 
 // Lychee runs only a helper of the version it was built with, so a helper and an app built from
-// different trees must not ship together: the packaged helper must carry the version in the
-// manifest, which is the one build-netd.mjs stamped at beforePack. A helper this machine can run
-// reports it; one built for another OS or architecture is searched for it, since -X main.version
-// puts the string among the binary's bytes.
+// different helper sources must not ship together: the packaged helper must carry the version in
+// the manifest, which is the one build-netd.mjs stamped at beforePack. A helper this machine can
+// run reports it; one built for another OS or architecture is searched for it, since
+// -X main.version puts the string among the binary's bytes.
 export function checkHelperVersion(binary, helperVersion, runnable) {
   if (runnable) {
     const stdout = execFileSync(binary, ['version'], { encoding: 'utf8', timeout: 10000 })

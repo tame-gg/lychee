@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { writeNotices } from './netd-notices.mjs'
 import { goEnv, pinnedToolchain } from './netd-toolchain.mjs'
-import { netdBuildArgs, netdVersion } from './netd-version.mjs'
+import { netdBuildArgs, netdBuildEnv, netdVersion } from './netd-version.mjs'
 
 // Cross-compiles native/netd into build/netd/<electron-builder os>-<arch>/ for every packaged
 // target, with no cgo so the binaries carry no host dependency. The output directory names use
@@ -13,7 +13,7 @@ import { netdBuildArgs, netdVersion } from './netd-version.mjs'
 // resources/helper/THIRD-PARTY-NOTICES-netd.md. Every go command runs the Go release go.mod's
 // toolchain line names, exactly (netd-toolchain.mjs). Every helper is stamped with the version
 // netd-version.mjs computes from the helper's source, the one Lychee is built to require, and is
-// built with the arguments that file holds.
+// built with the arguments and environment that file holds.
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const netdDir = join(root, 'native', 'netd')
@@ -70,7 +70,7 @@ for (const t of selected) {
   execFileSync('go', netdBuildArgs(t.goos, outPath, version), {
     cwd: netdDir,
     stdio: 'inherit',
-    env: goEnv({ GOOS: t.goos, GOARCH: t.goarch })
+    env: goEnv(netdBuildEnv(t.goos, t.goarch))
   })
   checkBuiltWith(outPath)
   copyFileSync(notices, join(outDir, NOTICES))
