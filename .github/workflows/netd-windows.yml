@@ -3,8 +3,8 @@ name: netd Windows
 # The Windows helper install (L-7) on a real Windows machine: the Go tests, the install, launch and
 # removal that scripts/netd-windows-ci.mts drives through Lychee's own launcher, the pure tests in
 # e2e/windowsInstall.spec.ts with their Windows-only cases, and the single-NIC smoke test of the
-# helper itself. Shipped builds keep Windows combining off until the manual Windows 11 checklist in
-# the PR has passed too; this job cannot show a UAC prompt.
+# helper itself. This job cannot answer a real UAC prompt; the manual Windows 11 checklist in spec
+# 12.7 covers that.
 on:
   workflow_dispatch:
   pull_request:

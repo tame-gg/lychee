@@ -32,6 +32,7 @@ import { setDiagnosticsExporter } from '../diagnosticsAction'
 import { buildDiagnosticsZip } from '../network/merge/diagnostics'
 import { connectOnlyLauncher, NativeLauncher } from '../network/merge/elevate'
 import { MergeController } from '../network/merge/mergeController'
+import { windowsLauncher } from '../network/merge/windowsInstall'
 import {
   NETD_LOG_NAME,
   NETD_LOG_ROTATIONS,
@@ -171,7 +172,9 @@ export function registerIpcHandlers(
             env: process.env,
             uid: process.getuid?.()
           },
-          logNetd
+          logNetd,
+          // Windows installs the helper under Program Files and starts it through its scheduled task.
+          { windows: process.platform === 'win32' ? windowsLauncher : undefined }
         ),
     version: app.getVersion(),
     readTailscaleStatus: recordedTailscaleStatus(testKnobs.tailscaleStatus),

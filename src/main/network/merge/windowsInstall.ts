@@ -1561,6 +1561,5 @@ export class WindowsLauncher implements PlatformLauncher {
   }
 }
 
-// The launcher a Windows NativeLauncher takes as `windows`. Shipped builds do not use it yet: the
-// gate in elevate.ts stays until the Windows 11 checklist has passed on real hardware.
+// The launcher a Windows NativeLauncher takes as `windows` (src/main/ipc/handlers.ts).
 export const windowsLauncher: PlatformLauncher = new WindowsLauncher()
