@@ -1,3 +1,5 @@
+<a href="https://tame.gg/projects/lychee"><img src="docs/images/banner.svg" width="100%" alt="Lychee: one download, every network you have. Blocks arrive over Wi-Fi, Ethernet and USB and assemble into a pixel lychee."></a>
+
 # Lychee
 
 Based on [Plexo](https://github.com/anmolkapil/plexo) by Anmol Kapil, MIT license.
