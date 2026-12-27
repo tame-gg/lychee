@@ -1,13 +1,11 @@
 import {
   app,
-  clipboard,
   dialog,
   Menu,
   shell,
   type BrowserWindow,
   type MenuItemConstructorOptions
 } from 'electron'
-import { execFile } from 'node:child_process'
 import { resolve } from 'node:path'
 import { autoUpdater } from 'electron-updater'
 import { IpcChannels } from '../shared/ipc-channels'
@@ -16,8 +14,6 @@ import { runDiagnosticsExport } from './diagnosticsAction'
 import { saveSettings } from './settings'
 
 const CHECK_EVERY_MS = 6 * 60 * 60_000
-/** How an ad-hoc signed Mac build, which can't install an update itself, gets one. */
-const BREW_UPGRADE = 'brew upgrade --cask lychee'
 /** Where an update the app couldn't install itself is downloaded from instead. */
 const DOWNLOAD_PAGE = 'https://tame.gg/projects/lychee/'
 
@@ -25,21 +21,27 @@ let state: UpdateState = { status: 'idle', autoUpdate: true }
 let getWindow: () => BrowserWindow | null = () => null
 /** A check asked for from the menu answers even when there's nothing new. */
 let asked = false
-/** Whether this build can install an update itself. Squirrel.Mac only installs an update signed
- * like the running app, and an ad-hoc signed one (identity "-") matches no other build, so a Mac
- * build without a Developer ID signature points to `brew upgrade --cask lychee` (or the website). */
 let canInstall = process.platform === 'win32'
 /** How many downloads a restart would pause (set by startUpdater). */
 let activeDownloads: () => Promise<number> = async () => 0
 
-function hasDeveloperId(): Promise<boolean> {
-  // process.execPath is Lychee.app/Contents/MacOS/Lychee.
-  const bundle = resolve(process.execPath, '../../..')
-  return new Promise((done) => {
-    execFile('codesign', ['-dvv', bundle], (error, stdout, stderr) =>
-      done(!error && /^Authority=Developer ID Application/m.test(`${stdout}${stderr}`))
-    )
-  })
+let sparkle:
+  { check: () => void; automatic: (enabled: boolean) => void; resume: () => void } | undefined
+
+function startSparkle(automatic: boolean): void {
+  // Keep the callback registered for the lifetime of the native controller.
+  const koffi: typeof import('koffi') = require('koffi')
+  const library = koffi.load(resolve(process.resourcesPath, '../Frameworks/LycheeUpdates.dylib'))
+  const confirm = koffi.proto('void ConfirmRestart(void)')
+  const callback = koffi.register(() => {
+    setImmediate(() => void restartToUpdate())
+  }, koffi.pointer(confirm))
+  sparkle = {
+    check: library.func('void checkForUpdates(void)'),
+    automatic: library.func('void setAutomaticChecks(bool enabled)'),
+    resume: library.func('void resumeUpdate(void)')
+  }
+  library.func('void startSparkle(bool automatic, ConfirmRestart *confirm)')(automatic, callback)
 }
 
 export function updateState(): UpdateState {
@@ -68,6 +70,10 @@ function isNoReleaseYet(error: unknown): boolean {
 }
 
 function check(fromMenu = false): void {
+  if (process.platform === 'darwin') {
+    sparkle?.check()
+    return
+  }
   const { status } = state
   // A failed download is tried again on the next timer check too.
   if (status === 'checking' || status === 'downloading' || status === 'ready') return
@@ -84,7 +90,8 @@ function download(): void {
 }
 
 function setAutoUpdate(on: boolean): void {
-  autoUpdater.autoDownload = on && canInstall
+  if (process.platform === 'darwin') sparkle?.automatic(on)
+  else autoUpdater.autoDownload = on && canInstall
   set({ autoUpdate: on })
   saveSettings({ autoUpdate: on }).catch((error) =>
     console.error('[lychee] failed to save the automatic updates setting', error)
@@ -105,22 +112,12 @@ function menuItems(): MenuItemConstructorOptions[] {
     })
   } else if (status === 'downloading') {
     items.push({ label: `Downloading ${version}…`, enabled: false })
-  } else if (status === 'available' && !canInstall && process.platform !== 'darwin') {
+  } else if (status === 'available' && !canInstall) {
     // A .deb or .rpm install: the package manager owns the files, so only the website link.
     items.push({
       label: `Get Lychee ${version} from the Website…`,
       click: () => void shell.openExternal(DOWNLOAD_PAGE)
     })
-  } else if (status === 'available' && !canInstall) {
-    // Ad-hoc Mac builds update through the Homebrew cask (tame-gg/homebrew-tap).
-    items.push(
-      { label: `Lychee ${version} is out: run ${BREW_UPGRADE}`, enabled: false },
-      { label: 'Copy Command', click: () => clipboard.writeText(BREW_UPGRADE) },
-      {
-        label: `Get Lychee ${version} from the Website…`,
-        click: () => void shell.openExternal(DOWNLOAD_PAGE)
-      }
-    )
   } else if (status === 'available') {
     items.push({ label: `Download Lychee ${version}`, click: download })
   } else if (status === 'error') {
@@ -136,7 +133,7 @@ function menuItems(): MenuItemConstructorOptions[] {
       click: () => check(true)
     },
     {
-      label: 'Update Automatically',
+      label: process.platform === 'darwin' ? 'Check Automatically' : 'Update Automatically',
       type: 'checkbox',
       checked: state.autoUpdate,
       click: (item) => setAutoUpdate(item.checked)
@@ -162,7 +159,8 @@ async function restartToUpdate(): Promise<void> {
       : dialog.showMessageBox(options))
     if (response !== 0) return
   }
-  autoUpdater.quitAndInstall(true, true)
+  if (sparkle) sparkle.resume()
+  else autoUpdater.quitAndInstall(true, true)
 }
 
 export function showUpdateMenu(): void {
@@ -212,7 +210,11 @@ export async function startUpdater(
   // electron-updater can only replace an AppImage; a .deb or .rpm install has no APPIMAGE.
   if (process.platform === 'linux') canInstall = Boolean(process.env.APPIMAGE)
   state = { ...state, autoUpdate }
-  if (process.platform === 'darwin' && app.isPackaged) canInstall = await hasDeveloperId()
+  if (process.platform === 'darwin') {
+    if (app.isPackaged) startSparkle(autoUpdate)
+    setAppMenu()
+    return
+  }
   autoUpdater.autoDownload = autoUpdate && canInstall
   // On by default for an rc build, and then it only ever looks for newer rc versions: 1.0.0 would
   // never reach it. Off, every build follows the latest*.yml on the CDN, whatever its version.

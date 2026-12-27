@@ -1,0 +1,30 @@
+name: Publish macOS updates
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Latest published stable tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+concurrency:
+  group: sparkle-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: macos-15
+    steps:
+      - uses: tame-gg/.github/sparkle@f140c923331fcea5595cdad449cde86befd73d5e
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          SPARKLE_CDN_KEY: ${{ secrets.SPARKLE_CDN_KEY }}
+          SPARKLE_KNOWN_HOSTS: ${{ secrets.SPARKLE_KNOWN_HOSTS }}
+          SPARKLE_CDN_HOST: ${{ secrets.SPARKLE_CDN_HOST }}

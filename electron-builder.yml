@@ -103,29 +103,35 @@ mac:
       arch: [x64, arm64]
   entitlementsInherit: build/entitlements.mac.plist
   extendInfo:
-    - NSDownloadsFolderUsageDescription: Lychee saves downloaded files to your Downloads folder.
+    SUFeedURL: https://cdn.tame.gg/lychee/arm64/appcast.xml
+    SUPublicEDKey: kQimGWQp1xDsx2OeZLAjtCDBB41L8aJoVbZ41X4II8o=
+    SUEnableAutomaticChecks: false
+    SUAutomaticallyUpdate: false
+    SUScheduledCheckInterval: 21600
+    SUVerifyUpdateBeforeExtraction: true
+    SURequireSignedFeed: true
+    NSDownloadsFolderUsageDescription: Lychee saves downloaded files to your Downloads folder.
     # Magnet links and .torrent files can be opened with Lychee, as one choice among others: it's
     # never made the default over a torrent client the user already has (LSHandlerRank).
     # lychee:// is Lychee's own scheme, so registering it takes nothing from another app.
-    - CFBundleURLTypes:
-        - CFBundleURLName: Magnet link
-          CFBundleURLSchemes: [magnet]
-        - CFBundleURLName: Lychee
-          CFBundleURLSchemes: [lychee]
-      CFBundleDocumentTypes:
-        - CFBundleTypeName: Torrent
-          CFBundleTypeRole: Viewer
-          LSHandlerRank: Alternate
-          CFBundleTypeExtensions: [torrent]
-          LSItemContentTypes: [org.bittorrent.torrent]
+    CFBundleURLTypes:
+      - CFBundleURLName: Magnet link
+        CFBundleURLSchemes: [magnet]
+      - CFBundleURLName: Lychee
+        CFBundleURLSchemes: [lychee]
+    CFBundleDocumentTypes:
+      - CFBundleTypeName: Torrent
+        CFBundleTypeRole: Viewer
+        LSHandlerRank: Alternate
+        CFBundleTypeExtensions: [torrent]
+        LSItemContentTypes: [org.bittorrent.torrent]
   # Ad-hoc signed by default: a downloaded ad-hoc app gets Gatekeeper's "unidentified developer"
   # prompt, where an unsigned one is reported as "damaged", and Apple Silicon won't run unsigned code.
   # Hardened runtime is off with it: its library validation rejects the ad-hoc signed Electron
   # Framework (no Team ID), and it only matters for notarization, which an ad-hoc build never gets.
   # With CSC_LINK/CSC_KEY_PASSWORD set, the release workflow turns both back on for a Developer ID
   # signature, notarized when APPLE_API_KEY, APPLE_API_KEY_ID and APPLE_API_ISSUER are set too (see
-  # .github/workflows/release.yml). Only a Developer ID build can update itself: macOS checks an
-  # update against the running app's signature, and an ad-hoc one matches no other build.
+  # .github/workflows/release.yml). Sparkle verifies both the appcast and the archive.
   identity: '-'
   hardenedRuntime: false
 dmg:
