@@ -20,6 +20,7 @@ permissions:
 
 jobs:
   cdn-publish:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.release.assets.*.name, 'latest-mac.yml') || !contains(github.event.release.assets.*.name, 'lychee-0.1.6-arm64-mac.zip')
     runs-on: ubuntu-latest
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}

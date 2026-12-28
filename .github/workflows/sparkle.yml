@@ -18,8 +18,24 @@ concurrency:
 jobs:
   publish:
     if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
+      # Homebrew builds the full dependency tree from source on Intel runners.
+      - name: Prepare rsync 3 for the CDN upload
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -q "rsync  version 3" <<< "$(rsync --version)"; then exit 0; fi
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/RsyncProject/rsync/releases/download/v3.5.2/rsync-3.5.2.tar.gz -o rsync.tar.gz
+          echo 'a10d591825251e070f74c98df3daad195def4ed81b4a2de16169026aea33f6c8  rsync.tar.gz' | shasum -a 256 -c -
+          tar xzf rsync.tar.gz
+          cd rsync-3.5.2
+          ./configure --disable-idn --disable-md2man --disable-openssl --disable-xxhash --disable-zstd --disable-lz4
+          make -j4 rsync
+          mkdir "$RUNNER_TEMP/transfer"
+          cp rsync "$RUNNER_TEMP/transfer/"
+          echo "$RUNNER_TEMP/transfer" >> "$GITHUB_PATH"
       - uses: tame-gg/.github/sparkle@f140c923331fcea5595cdad449cde86befd73d5e
         env:
           GH_TOKEN: ${{ github.token }}
