@@ -38,7 +38,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Build and vet on armbeast before the tests that need loopback aliases
+  # and privileged helper installation on a disposable Apple Silicon machine.
+  compile-macos:
+    runs-on: ${{ github.event_name == 'pull_request' && 'macos-15' || fromJSON('["self-hosted","macOS","ARM64","m1-pro"]') }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/netd/go.mod
+          cache-dependency-path: native/netd/go.sum
+      - run: npm ci --ignore-scripts
+      - name: Vet
+        working-directory: native/netd
+        run: go vet ./...
+      - run: node scripts/build-netd.mjs --host
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-netd
+          path: build/netd/mac-arm64/lychee-netd
+          if-no-files-found: error
+          retention-days: 1
+
   go-macos:
+    needs: compile-macos
     name: Go tests (macOS, race detector)
     runs-on: macos-15
     timeout-minutes: 20
@@ -58,9 +85,6 @@ jobs:
           sudo -n ifconfig lo0 alias 127.0.0.2/32
           sudo -n ifconfig lo0 alias 127.0.0.3/32
 
-      - name: Vet
-        working-directory: native/netd
-        run: go vet ./...
 
       # Three runs each, so a timing-dependent test has more than one chance to fail.
       - name: Test with the race detector
@@ -69,7 +93,7 @@ jobs:
 
   package-macos:
     name: macOS packages
-    runs-on: ${{ (github.event_name == 'pull_request' || github.ref != 'refs/heads/main') && 'macos-15' || fromJSON('["self-hosted","macOS","ARM64","m1-pro"]') }}
+    runs-on: ${{ github.event_name == 'pull_request' && 'macos-15' || fromJSON('["self-hosted","macOS","ARM64","m1-pro"]') }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -133,6 +157,7 @@ jobs:
           check dist/mac-arm64/Lychee.app arm64
 
   real-helper-macos:
+    needs: compile-macos
     name: Real helper (macOS)
     runs-on: macos-15
     timeout-minutes: 30
@@ -153,8 +178,11 @@ jobs:
       - name: Install dependencies
         run: npm ci --ignore-scripts
 
-      - name: Build lychee-netd
-        run: node scripts/build-netd.mjs --host
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-netd
+          path: build/netd/mac-arm64
+      - run: chmod +x build/netd/mac-arm64/lychee-netd
 
       # The one-time setup runs through sudo in place of the administrator prompt; the runner's sudo
       # needs no password. It installs the helper and the sudoers rule, starts combining through

@@ -18,7 +18,7 @@ concurrency:
 jobs:
   publish:
     if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
-    runs-on: macos-15
+    runs-on: [self-hosted, macOS, ARM64, m1-pro]
     steps:
       - uses: tame-gg/.github/sparkle@f140c923331fcea5595cdad449cde86befd73d5e
         env:
