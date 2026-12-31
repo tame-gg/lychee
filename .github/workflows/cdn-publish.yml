@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   cdn-publish:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, beast]
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
       CDN_SSH_KEY: ${{ secrets.CDN_SSH_KEY }}

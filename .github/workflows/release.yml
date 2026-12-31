@@ -24,7 +24,7 @@ jobs:
     name: Merge the macOS update info
     if: ${{ !cancelled() }}
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, beast]
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -74,7 +74,7 @@ jobs:
   release:
     if: ${{ !cancelled() && github.event_name == 'push' }}
     needs: [build, mac-update-info]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, beast]
     # Only this job writes: it creates the draft release, or adds to it.
     permissions:
       contents: write
