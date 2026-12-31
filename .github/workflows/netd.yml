@@ -69,7 +69,7 @@ jobs:
 
   package-macos:
     name: macOS packages
-    runs-on: macos-15
+    runs-on: ${{ (github.event_name == 'pull_request' || github.ref != 'refs/heads/main') && 'macos-15' || fromJSON('["self-hosted","macOS","ARM64","m1-pro"]') }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
